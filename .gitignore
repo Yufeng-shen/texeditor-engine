@@ -1,0 +1,7 @@
+/texlive-source/
+/build/
+*.fmt
+*.log
+*.aux
+*.pdf
+.DS_Store

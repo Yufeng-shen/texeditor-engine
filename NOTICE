@@ -1,0 +1,43 @@
+TeXEditor Incremental Engine — Copyright & Modification Notice
+================================================================
+
+This notice is provided in accordance with GNU GPLv3 / GNU AGPLv3 Section 5(a)
+to carry prominent notices of modifications made to upstream works.
+
+Modified by: Yufeng Shen
+Modification year: 2026
+License for TeXEditor engine additions and build scripts:
+  GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
+  See LICENSE and engine/LICENSE.
+
+Upstream Source Base:
+  TeX Live (https://github.com/TeX-Live/texlive-source.git)
+  Pinned commit SHA (texlive-source.ref): 73900753804455f80d9e04cbed39eea2b415968e
+
+Upstream Attribution:
+  - pdfTeX: Copyright 1996-2026 Han The Thanh (<thanh@pdftex.org>),
+    licensed under GNU GPL v2 or later (with pdftexextra.c in the public domain).
+  - e-TeX: Peter Breitenlohner and the NTS team.
+  - TeX: Donald E. Knuth.
+  - Upstream pdftex.web is kept unmodified; all Web2C changes are applied via
+    change files and hook patches under engine/tl-hooks/.
+
+Modified Upstream Files (patched against commit 73900753804455f80d9e04cbed39eea2b415968e):
+  - texlive-source/texk/web2c/pdftexdir/avlstuff.c
+  - texlive-source/texk/web2c/pdftexdir/pdftex.ch
+  - texlive-source/texk/web2c/pdftexdir/pdftex.defines
+  - texlive-source/texk/web2c/pdftexdir/pdftexextra.c
+  - texlive-source/texk/web2c/pdftexdir/pdftoepdf.cc
+  - texlive-source/texk/web2c/pdftexdir/ptexlib.h
+  - texlive-source/texk/web2c/pdftexdir/utils.c
+  - texlive-source/texk/web2c/pdftexdir/writeenc.c
+  - texlive-source/texk/web2c/pdftexdir/writefont.c
+  - texlive-source/texk/web2c/pdftexdir/writepng.c
+  - texlive-source/texk/web2c/pdftexdir/writettf.c
+  - texlive-source/texk/web2c/pdftexdir/writezip.c
+
+Combined Corresponding Source:
+  When compiled and linked into pdftex / pdftex.wasm / bibtex.wasm, the
+  TeXEditor AGPL-3.0-or-later engine modules (engine/src/, engine/include/) and
+  upstream GPL-2.0-or-later Web2C/pdfTeX sources are distributed together under
+  the GNU AGPLv3 (compatible with GPL-2.0-or-later via GPLv3 Section 13).
