@@ -395,6 +395,7 @@ void texeditor_cow_set_fast_forward_mode(int min_keep_cp, int target_cp);
 extern int texeditor_fast_forward_target_cp;
 extern int texeditor_retypeset_edit_vfs_file_idx;
 extern int texeditor_last_edit_aux_changed;
+extern int texeditor_reextract_only;
 
 /* Node tree & vertical list hashers */
 uint64_t texeditor_hash_node_tree(halfword p);

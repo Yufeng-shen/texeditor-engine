@@ -349,19 +349,37 @@ static void texeditor_fill_hit_from_glyph(const texeditor_display_list_t *dl,
 
         if (is_after && src && te < src_len && src[te] == '}') {
             if (box.role == TEXEDITOR_ROLE_SUB || box.role == TEXEDITOR_ROLE_SUP) {
-                for (size_t i = 0; i < dl->math_ast_count; i++) {
-                    const texeditor_math_ast_node_t *n = &dl->math_ast[i];
-                    if (n->is_slot && (n->role == TEXEDITOR_ROLE_SUB || n->role == TEXEDITOR_ROLE_SUP) &&
-                        n->file_id == fid && n->end_offset == te && ts >= n->start_offset && n->width_sp > 0) {
-                        int32_t slot_x1 = n->x_sp + n->width_sp;
-                        int32_t slot_y0 = n->y_sp - n->height_sp;
-                        int32_t slot_y1 = n->y_sp + n->depth_sp;
-                        if (click_x_sp > slot_x1 + 32768 &&
-                            (click_y_sp < slot_y0 - 32768 || click_y_sp > slot_y1 + 32768)) {
-                            out->cursor_offset = te + 1;
-                        }
-                        break;
+                /* Compute script group bounding box from display glyphs in the same braced group */
+                size_t brace_start = te;
+                int depth = 1;
+                while (brace_start > 0 && depth > 0) {
+                    brace_start--;
+                    if (src[brace_start] == '}') depth++;
+                    else if (src[brace_start] == '{') depth--;
+                }
+                int32_t slot_x1 = box.x_sp + box.width_sp;
+                int32_t slot_y0 = box.y_sp - box.height_sp;
+                int32_t slot_y1 = box.y_sp + box.depth_sp;
+                for (size_t i = 0; i < dl->glyph_count; i++) {
+                    const texeditor_display_glyph_t *it = &dl->glyphs[i];
+                    if (it->role != box.role || it->src_tag == 0) continue;
+                    if (TEXEDITOR_TAG_FILE_ID(it->src_tag) != fid) continue;
+                    uint32_t ic = TEXEDITOR_TAG_CHAR_OFF(it->src_tag);
+                    uint32_t im = TEXEDITOR_TAG_MACRO_OFF(it->src_tag);
+                    uint32_t ioff = (ic > 0) ? ic : im;
+                    if ((box.group_id > 0 && it->group_id == box.group_id) ||
+                        (ioff > brace_start && ioff < te)) {
+                        int32_t ix1 = it->x_sp + it->width_sp;
+                        int32_t iy0 = it->y_sp - it->height_sp;
+                        int32_t iy1 = it->y_sp + it->depth_sp;
+                        if (ix1 > slot_x1) slot_x1 = ix1;
+                        if (iy0 < slot_y0) slot_y0 = iy0;
+                        if (iy1 > slot_y1) slot_y1 = iy1;
                     }
+                }
+                if (click_x_sp > slot_x1 + 32768 &&
+                    (click_y_sp < slot_y0 - 32768 || click_y_sp > slot_y1 + 32768)) {
+                    out->cursor_offset = te + 1;
                 }
             } else if (box.role == TEXEDITOR_ROLE_NONE && moff > 0 && click_x_sp > box.x_sp + box.width_sp + 65536) {
                 out->cursor_offset = te + 1;
@@ -539,28 +557,67 @@ static void texeditor_fill_hit_from_rule(const texeditor_display_list_t *dl,
     out->is_after = 0;
 
     if ((r->role == TEXEDITOR_ROLE_BAR || r->role == TEXEDITOR_ROLE_RADICAL) &&
-        coff == 0 && moff > 0 && r->width_sp > 0) {
+        coff == 0 && moff > 0 && r->width_sp > 0 && src && moff < src_len) {
         int32_t right_cut = r->x_sp + (int32_t)(((int64_t)r->width_sp * 80) / 100);
         if (click_x_sp > right_cut) {
-            for (size_t i = 0; i < dl->math_ast_count; i++) {
-                const texeditor_math_ast_node_t *n = &dl->math_ast[i];
-                if (n->role == r->role && n->file_id == fid && n->cmd_offset == moff) {
-                    uint32_t after_off = n->end_offset;
-                    if (r->role == TEXEDITOR_ROLE_RADICAL && src && after_off < src_len && src[after_off] == '}') {
-                        after_off++;
+            size_t p = moff + 1;
+            while (p < src_len && texeditor_is_ascii_alpha((unsigned char)src[p])) p++;
+            p = texeditor_skip_ws(src, p, src_len);
+            while (p < src_len && src[p] == '[') {
+                size_t q = p + 1;
+                int bd = 0;
+                while (q < src_len) {
+                    if (src[q] == '\\' && q + 1 < src_len) { q += 2; continue; }
+                    if (src[q] == '{') bd++;
+                    else if (src[q] == '}' && bd > 0) bd--;
+                    else if (src[q] == ']' && bd == 0) { q++; break; }
+                    q++;
+                }
+                p = texeditor_skip_ws(src, q, src_len);
+            }
+            int n_args = (r->role == TEXEDITOR_ROLE_BAR) ? 2 : 1;
+            int matched_args = 0;
+            for (int k = 0; k < n_args; k++) {
+                p = texeditor_skip_ws(src, p, src_len);
+                if (p < src_len && src[p] == '{') {
+                    size_t end_b = texeditor_find_closing_brace(src, src_len, p);
+                    if (end_b > p) {
+                        p = end_b;
+                        matched_args++;
+                    } else {
+                        break;
                     }
-                    out->cursor_offset = after_off;
-                    out->token_end = after_off;
-                    out->is_after = 1;
-                    if (n->width_sp > 0) {
-                        out->x_sp = n->x_sp;
-                        out->y_sp = n->y_sp;
-                        out->width_sp = n->width_sp;
-                        out->height_sp = n->height_sp;
-                        out->depth_sp = n->depth_sp;
-                    }
+                } else {
                     break;
                 }
+            }
+            if (matched_args == n_args && p > moff) {
+                uint32_t after_off = (uint32_t)p;
+                out->cursor_offset = after_off;
+                out->token_end = after_off;
+                out->is_after = 1;
+                int32_t bx0 = r->x_sp, bx1 = r->x_sp + r->width_sp;
+                int32_t by0 = r->y_sp - r->height_sp, by1 = r->y_sp;
+                for (size_t i = 0; i < dl->glyph_count; i++) {
+                    const texeditor_display_glyph_t *g = &dl->glyphs[i];
+                    if (g->src_tag == 0 || TEXEDITOR_TAG_FILE_ID(g->src_tag) != fid) continue;
+                    uint32_t gc = TEXEDITOR_TAG_CHAR_OFF(g->src_tag);
+                    uint32_t gm = TEXEDITOR_TAG_MACRO_OFF(g->src_tag);
+                    uint32_t goff = (gc > 0) ? gc : gm;
+                    if (goff >= moff && goff < after_off) {
+                        int32_t gx0 = g->x_sp, gx1 = g->x_sp + g->width_sp;
+                        int32_t gy0 = g->y_sp - g->height_sp, gy1 = g->y_sp + g->depth_sp;
+                        if (gx0 < bx0) bx0 = gx0;
+                        if (gx1 > bx1) bx1 = gx1;
+                        if (gy0 < by0) by0 = gy0;
+                        if (gy1 > by1) by1 = gy1;
+                    }
+                }
+                out->x_sp = bx0;
+                out->y_sp = by1;
+                out->width_sp = bx1 - bx0;
+                out->height_sp = by1 - by0;
+                out->depth_sp = 0;
             }
         }
     }
@@ -745,81 +802,96 @@ static int texeditor_finish_match(const texeditor_match_t *m, int *out_page, tex
     return 0;
 }
 
-static int texeditor_find_math_ast_on_page(const texeditor_display_list_t *dl, uint16_t file_id,
-                                           uint32_t char_offset, texeditor_math_ast_node_t *out_node)
+static int texeditor_crosses_cell_boundary(const char *src, size_t src_len,
+                                           uint32_t off1, uint32_t off2)
 {
-    if (!dl || dl->math_ast_count == 0) return -1;
+    if (!src || src_len == 0 || off1 == off2) return 0;
+    size_t lo = (size_t)(off1 < off2 ? off1 : off2);
+    size_t hi = (size_t)(off1 < off2 ? off2 : off1);
+    if (lo >= src_len) return 0;
+    if (hi > src_len) hi = src_len;
+    if (hi - lo > 512) return 1;
 
-    const texeditor_math_ast_node_t *best = NULL;
-    int best_tier = 99;
-    uint32_t best_span = 0xFFFFFFFFU;
+    size_t line_start = lo;
+    while (line_start > 0 && src[line_start - 1] != '\n') {
+        line_start--;
+    }
+    int in_comment = 0;
+    for (size_t k = line_start; k < lo; k++) {
+        if (src[k] == '%' && texeditor_is_unescaped(src, k)) {
+            in_comment = 1;
+            break;
+        }
+    }
 
-    for (size_t i = 0; i < dl->math_ast_count; i++) {
-        const texeditor_math_ast_node_t *n = &dl->math_ast[i];
-        if (file_id > 0 && n->file_id != file_id) continue;
-
-        int tier = 99;
-        if (n->is_slot && n->start_offset == n->end_offset && char_offset == n->start_offset) {
-            tier = 0; /* Exact empty slot cursor */
-        } else if (n->start_offset < n->end_offset &&
-                   char_offset >= n->start_offset && char_offset < n->end_offset) {
-            tier = 1; /* Strictly inside slot/content span */
-        } else if (n->start_offset < n->end_offset && char_offset == n->end_offset) {
-            tier = 2; /* Closing boundary of slot/construct */
-        } else if (char_offset >= n->cmd_offset && char_offset <= n->end_offset) {
-            tier = 3; /* Command/syntax prefix of construct (\frac, \sqrt, _, ^) */
-        } else {
+    for (size_t p = lo; p < hi; p++) {
+        if (src[p] == '\n') {
+            in_comment = 0;
             continue;
         }
-
-        uint32_t span = (n->end_offset >= n->cmd_offset) ? (n->end_offset - n->cmd_offset) : 0;
-        int better = 0;
-        if (!best) {
-            better = 1;
-        } else if (tier < best_tier) {
-            better = 1;
-        } else if (tier == best_tier) {
-            if (span < best_span) {
-                better = 1;
-            } else if (span == best_span && n->is_slot && !best->is_slot) {
-                better = 1;
-            }
+        if (in_comment) continue;
+        if (src[p] == '%' && texeditor_is_unescaped(src, p)) {
+            in_comment = 1;
+            continue;
         }
-        if (better) {
-            best = n;
-            best_tier = tier;
-            best_span = span;
+        if (src[p] == '&' && texeditor_is_unescaped(src, p)) {
+            return 1;
+        }
+        if (src[p] == '\\' && p + 1 < hi && src[p + 1] == '\\' &&
+            texeditor_is_unescaped(src, p)) {
+            return 1;
         }
     }
-
-    if (best) {
-        if (out_node) *out_node = *best;
-        return 0;
-    }
-    return -1;
+    return 0;
 }
 
-int texeditor_find_math_ast_at_offset(int page_num, uint16_t file_id, uint32_t char_offset,
-                                      texeditor_math_ast_node_t *out_node)
+static int texeditor_crosses_math_end(const char *src, size_t src_len,
+                                      uint32_t off1, uint32_t off2)
 {
-    if (char_offset == 0) return -1;
-    const texeditor_display_list_t *dl_req = texeditor_get_page_display_list(page_num);
-    if (dl_req && texeditor_find_math_ast_on_page(dl_req, file_id, char_offset, out_node) == 0) {
-        return 0;
+    if (!src || src_len == 0) return 0;
+    size_t lo = (size_t)(off1 < off2 ? off1 : off2);
+    size_t hi = (size_t)(off1 < off2 ? off2 : off1);
+    if (lo >= src_len) return 0;
+    if (hi >= src_len) hi = src_len - 1;
+    if (hi - lo > 512) return 1;
+
+    size_t line_start = lo;
+    while (line_start > 0 && src[line_start - 1] != '\n') {
+        line_start--;
     }
-    for (int p = 1; p < TEXEDITOR_MAX_CACHED_PAGES; p++) {
-        if (p == page_num) continue;
-        const texeditor_display_list_t *dl = texeditor_get_page_display_list(p);
-        if (dl && texeditor_find_math_ast_on_page(dl, file_id, char_offset, out_node) == 0) {
-            return 0;
+    int in_comment = 0;
+    for (size_t k = line_start; k < lo; k++) {
+        if (src[k] == '%' && texeditor_is_unescaped(src, k)) {
+            in_comment = 1;
+            break;
         }
     }
-    return -1;
+
+    for (size_t p = lo; p <= hi; p++) {
+        if (src[p] == '\n') {
+            in_comment = 0;
+            continue;
+        }
+        if (in_comment) continue;
+        if (src[p] == '%' && texeditor_is_unescaped(src, p)) {
+            in_comment = 1;
+            continue;
+        }
+        if (!texeditor_is_unescaped(src, p)) continue;
+        if (src[p] == '$') return 1;
+        if (src[p] == '\\' && p + 1 < src_len) {
+            if (src[p + 1] == ']' || src[p + 1] == ')') return 1;
+            if (p + 5 <= src_len && strncmp(src + p, "\\end{", 5) == 0) return 1;
+        }
+    }
+    return 0;
 }
 
 static void texeditor_scan_nearest_coff_on_page(int page, uint16_t file_id, uint32_t char_offset,
+                                             const char *src, size_t src_len,
                                              int use_pref, int32_t prefer_x_sp, int32_t prefer_y_sp,
-                                             int32_t *best_diff, double *best_pref_d2,
+                                             int *best_crosses, int32_t *best_diff,
+                                             double *best_pref_d2,
                                              texeditor_match_t *best_m, int *has_best)
 {
     const texeditor_display_list_t *dl = texeditor_get_page_display_list(page);
@@ -830,6 +902,7 @@ static void texeditor_scan_nearest_coff_on_page(int page, uint16_t file_id, uint
         if (file_id > 0 && fid != file_id) continue;
         uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(g->src_tag);
         if (coff == 0) continue;
+        int crosses = texeditor_crosses_cell_boundary(src, src_len, coff, char_offset);
         int32_t signed_diff = (int32_t)coff - (int32_t)char_offset;
         int is_after = (signed_diff > 0) ? 1 : 0;
         int32_t diff = (signed_diff < 0) ? -signed_diff : signed_diff;
@@ -837,10 +910,18 @@ static void texeditor_scan_nearest_coff_on_page(int page, uint16_t file_id, uint
         double dx = use_pref ? (double)(g->x_sp - prefer_x_sp) : 0.0;
         double dy = use_pref ? (double)(g->y_sp - prefer_y_sp) : 0.0;
         double d2 = dx * dx + dy * dy;
-        if (!*has_best ||
-            diff < *best_diff ||
-            (diff == *best_diff && is_after < best_after) ||
-            (use_pref && diff == *best_diff && is_after == best_after && d2 < *best_pref_d2)) {
+        int better = 0;
+        if (!*has_best || crosses < *best_crosses) {
+            better = 1;
+        } else if (crosses == *best_crosses) {
+            if (diff < *best_diff ||
+                (diff == *best_diff && is_after < best_after) ||
+                (use_pref && diff == *best_diff && is_after == best_after && d2 < *best_pref_d2)) {
+                better = 1;
+            }
+        }
+        if (better) {
+            *best_crosses = crosses;
             *best_diff = diff;
             *best_pref_d2 = d2;
             texeditor_fill_from_glyph(best_m, page, g);
@@ -856,6 +937,7 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
     texeditor_match_t best_m;
     memset(&best_m, 0, sizeof(best_m));
     int has_best = 0;
+    int best_crosses = 1;
     int32_t best_diff = 0x7FFFFFFF;
     double best_pref_d2 = 0.0;
     int use_pref = (prefer_page > 0 && prefer_y_sp > 0);
@@ -907,6 +989,9 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
     }
 
     if (char_offset > 0) {
+        size_t src_len = 0;
+        const char *src = texeditor_vfs_source(file_id, &src_len);
+
         static int pages[TEXEDITOR_MAX_CACHED_PAGES];
         int npages = 0;
         int start_page = (use_pref && texeditor_get_page_display_list(prefer_page) != NULL)
@@ -917,13 +1002,15 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
              * 900-page document only search the local page neighborhood (+/-2 pages)
              * instead of scanning all 255 cached display lists on every pass. */
             texeditor_scan_nearest_coff_on_page(start_page, file_id, char_offset,
+                                                src, src_len,
                                                 use_pref, prefer_x_sp, prefer_y_sp,
-                                                &best_diff, &best_pref_d2, &best_m, &has_best);
+                                                &best_crosses, &best_diff, &best_pref_d2,
+                                                &best_m, &has_best);
         }
         int start_page_Scanned = (npages > 0);
         int max_p = texeditor_get_total_pages();
         if (max_p >= TEXEDITOR_MAX_CACHED_PAGES) max_p = TEXEDITOR_MAX_CACHED_PAGES - 1;
-        if (has_best && best_diff <= 12) {
+        if (has_best && best_crosses == 0 && best_diff <= 12) {
             static const int k_local_deltas[] = { 1, -1, 2, -2 };
             for (size_t di = 0; di < sizeof(k_local_deltas) / sizeof(k_local_deltas[0]); di++) {
                 int cand_p = start_page + k_local_deltas[di];
@@ -933,17 +1020,29 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
                 }
             }
         } else {
-            for (int p = 1; p <= max_p; p++) {
-                if (p == start_page || texeditor_get_page_display_list(p) == NULL) continue;
-                pages[npages++] = p;
+            int cand_pages[8];
+            int n_cands = texeditor_dl_find_candidate_pages(file_id, char_offset, cand_pages, 8);
+            for (int ci = 0; ci < n_cands; ci++) {
+                int cp = cand_pages[ci];
+                int neigh[3] = { cp, cp - 1, cp + 1 };
+                for (int ni = 0; ni < 3; ni++) {
+                    int p = neigh[ni];
+                    if (p < 1 || p > max_p || p == start_page) continue;
+                    int dup = 0;
+                    for (int k = 0; k < npages; k++) {
+                        if (pages[k] == p) { dup = 1; break; }
+                    }
+                    if (!dup && texeditor_get_page_display_list(p) != NULL) {
+                        pages[npages++] = p;
+                    }
+                }
             }
-        }
-
-        const char *src = NULL;
-        size_t src_len = 0;
-        if (file_id > 0 && file_id <= (uint16_t)texeditor_vfs_file_count && texeditor_vfs_files[file_id - 1].in_use) {
-            src = (const char *)texeditor_vfs_files[file_id - 1].data;
-            src_len = texeditor_vfs_files[file_id - 1].len;
+            if (npages <= (start_page_Scanned ? 1 : 0)) {
+                for (int p = 1; p <= max_p; p++) {
+                    if (p == start_page || texeditor_get_page_display_list(p) == NULL) continue;
+                    pages[npages++] = p;
+                }
+            }
         }
 
         uint32_t cmd_start = 0, cmd_end = 0;
@@ -1083,30 +1182,6 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
             }
         }
 
-        /* Pass 2.5: Exact empty math AST slot (e.g. \frac{}{b}, x^{}) */
-        for (int pi = 0; pi < npages; pi++) {
-            int p = pages[pi];
-            const texeditor_display_list_t *dl = texeditor_get_page_display_list(p);
-            texeditor_math_ast_node_t ast;
-            if (texeditor_find_math_ast_on_page(dl, file_id, char_offset, &ast) == 0 &&
-                ast.is_slot && ast.start_offset == ast.end_offset &&
-                ast.start_offset == char_offset && ast.width_sp > 0) {
-                texeditor_match_t m;
-                memset(&m, 0, sizeof(m));
-                m.g.x_sp = ast.x_sp;
-                m.g.y_sp = ast.y_sp;
-                m.g.width_sp = ast.width_sp;
-                m.g.height_sp = ast.height_sp;
-                m.g.depth_sp = ast.depth_sp;
-                m.g.role = ast.role;
-                m.g.group_id = ast.group_id;
-                m.g.src_tag = TEXEDITOR_TAG_MAKE(ast.file_id, ast.cmd_offset, ast.start_offset);
-                m.page = p;
-                m.is_rule = 0;
-                return texeditor_finish_match(&m, out_page, out_glyph);
-            }
-        }
-
         /* Pass 3: Closing brace '}' -> largest source item offset < char_offset (right edge) across pages */
         if (is_close_brace) {
             texeditor_match_t cand;
@@ -1124,6 +1199,7 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
                     uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(g->src_tag);
                     uint32_t item_off = (coff > 0) ? coff : (g->role > 0 ? moff : 0);
                     if (item_off > 0 && item_off < char_offset && (char_offset - item_off) <= 64 &&
+                        !texeditor_crosses_cell_boundary(src, src_len, item_off, char_offset) &&
                         (item_off > max_off || (has_cand && p == cand_page && item_off == max_off))) {
                         max_off = item_off;
                         cand_page = p;
@@ -1138,7 +1214,9 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
                     uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(r->src_tag);
                     uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(r->src_tag);
                     uint32_t item_off = (coff > 0) ? coff : (r->role > 0 ? moff : 0);
-                    if (item_off > 0 && item_off < char_offset && (char_offset - item_off) <= 64 && item_off > max_off) {
+                    if (item_off > 0 && item_off < char_offset && (char_offset - item_off) <= 64 &&
+                        !texeditor_crosses_cell_boundary(src, src_len, item_off, char_offset) &&
+                        item_off > max_off) {
                         max_off = item_off;
                         cand_page = p;
                         texeditor_fill_from_rule(&cand, p, r);
@@ -1170,9 +1248,11 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
                     uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(g->src_tag);
                     uint32_t item_off = (coff > 0) ? coff : moff;
                     if (item_off == 0) continue;
+                    if (texeditor_crosses_cell_boundary(src, src_len, item_off, char_offset)) continue;
                     if (item_off < char_offset && (char_offset - item_off) <= 32) {
                         has_prev_math = 1;
-                    } else if (item_off >= char_offset && (item_off - char_offset) <= 32 && item_off < min_next_off) {
+                    } else if (item_off >= char_offset && (item_off - char_offset) <= 32 && item_off < min_next_off &&
+                               !texeditor_crosses_math_end(src, src_len, char_offset, item_off)) {
                         min_next_off = item_off;
                         texeditor_fill_from_glyph(&next_cand, p, g);
                         has_next_math = 1;
@@ -1187,9 +1267,11 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
                     uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(r->src_tag);
                     uint32_t item_off = (coff > 0) ? coff : moff;
                     if (item_off == 0) continue;
+                    if (texeditor_crosses_cell_boundary(src, src_len, item_off, char_offset)) continue;
                     if (item_off < char_offset && (char_offset - item_off) <= 32) {
                         has_prev_math = 1;
-                    } else if (item_off >= char_offset && (item_off - char_offset) <= 32 && item_off < min_next_off) {
+                    } else if (item_off >= char_offset && (item_off - char_offset) <= 32 && item_off < min_next_off &&
+                               !texeditor_crosses_math_end(src, src_len, char_offset, item_off)) {
                         min_next_off = item_off;
                         texeditor_fill_from_rule(&next_cand, p, r);
                         has_next_math = 1;
@@ -1204,10 +1286,12 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
         /* Pass 5: Nearest non-zero coff fallback on the preferred/requested page (prose continuity) */
         if (!start_page_Scanned) {
             texeditor_scan_nearest_coff_on_page(start_page, file_id, char_offset,
+                                                src, src_len,
                                                 use_pref, prefer_x_sp, prefer_y_sp,
-                                                &best_diff, &best_pref_d2, &best_m, &has_best);
+                                                &best_crosses, &best_diff, &best_pref_d2,
+                                                &best_m, &has_best);
         }
-        if (has_best && best_diff <= 20) {
+        if (has_best && (best_diff <= 20 || (best_crosses == 0 && best_diff <= 64))) {
             return texeditor_finish_match(&best_m, out_page, out_glyph);
         }
 
@@ -1233,8 +1317,10 @@ int texeditor_find_glyph_by_offset_pref(int page_num, uint16_t file_id, uint32_t
         for (int p = 1; p <= max_p; p++) {
             if (p == start_page) continue;
             texeditor_scan_nearest_coff_on_page(p, file_id, char_offset,
+                                                src, src_len,
                                                 use_pref, prefer_x_sp, prefer_y_sp,
-                                                &best_diff, &best_pref_d2, &best_m, &has_best);
+                                                &best_crosses, &best_diff, &best_pref_d2,
+                                                &best_m, &has_best);
         }
     }
 

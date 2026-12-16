@@ -32,11 +32,17 @@ uint64_t *texeditor_mem_role_group = NULL;
 
 
 static uint64_t texeditor_cur_src_tag = 0;
+static uint64_t texeditor_last_user_src_tag = 0;
 static uint8_t  texeditor_cur_role = TEXEDITOR_ROLE_NONE;
 static uint32_t texeditor_cur_group_id = 0;
 static uint32_t texeditor_next_group_id = 1;
 static uint8_t  texeditor_next_clean_role = TEXEDITOR_ROLE_NONE;
 static int      texeditor_mlist_depth = 0;
+
+#define TEXEDITOR_ALIGN_ID_STACK 64
+static uint32_t texeditor_align_id_stack[TEXEDITOR_ALIGN_ID_STACK];
+static int      texeditor_align_id_sp = 0;
+static uint32_t texeditor_next_align_id = 1;
 
 static inline uint64_t texeditor_cur_rg(void)
 {
@@ -124,6 +130,7 @@ void texeditor_src_tag_init(void)
 static void texeditor_dl_reset_transient_scalars(void)
 {
     texeditor_cur_src_tag = 0;
+    texeditor_last_user_src_tag = 0;
     texeditor_cur_role = TEXEDITOR_ROLE_NONE;
     texeditor_cur_group_id = 0;
     texeditor_next_clean_role = TEXEDITOR_ROLE_NONE;
@@ -142,6 +149,7 @@ static void texeditor_dl_reset_transient_scalars(void)
     texeditor_in_futurelet = 0;
     texeditor_fl_sp = 0;
     texeditor_exp_sp = 0;
+    texeditor_align_id_sp = 0;
 }
 
 
@@ -158,6 +166,7 @@ void texeditor_src_tag_reset_all(void)
     memset(&texeditor_dl_retypeset_saved, 0, sizeof(texeditor_dl_retypeset_saved));
     texeditor_dl_reset_transient_scalars();
     texeditor_next_group_id = 1;
+    texeditor_next_align_id = 1;
     texeditor_src_tag_init();
 }
 
@@ -406,8 +415,78 @@ void texeditorsrctagendtokenlist(void)
 
 static int texeditor_c0_captured = 0;
 static int texeditor_checkpoint1_post_preamble = 0;
+static int texeditor_at_big_switch = 0;
+static int texeditor_gxt_nested_depth = 0;
 extern int texeditor_should_skip_pdf_shipout(void);
 extern int texeditor_is_worker_enabled(void);
+
+void texeditorbigswitchenter(void)
+{
+    texeditor_at_big_switch = 1;
+    texeditor_gxt_nested_depth = 0;
+}
+
+void texeditorbigswitchleave(void)
+{
+    texeditor_at_big_switch = 0;
+}
+
+void texeditorgxtnestedbegin(void)
+{
+    texeditor_gxt_nested_depth++;
+}
+
+void texeditorgxtnestedend(void)
+{
+    if (texeditor_gxt_nested_depth > 0) {
+        texeditor_gxt_nested_depth--;
+    }
+}
+
+void texeditor_reset_big_switch_state(void)
+{
+    texeditor_at_big_switch = 0;
+    texeditor_gxt_nested_depth = 0;
+}
+
+static int texeditor_buffer_matches_doc_arg(int loc, int limit)
+{
+    while (loc <= limit && ((unsigned char)buffer[loc] == ' ' || (unsigned char)buffer[loc] == '\t')) {
+        loc++;
+    }
+    if (loc + 9 > limit) return 0;
+    static const char doc_arg[10] = "{document}";
+    for (int k = 0; k < 10; k++) {
+        if ((unsigned char)buffer[loc + k] != (unsigned char)doc_arg[k]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int texeditor_buffer_matches_begin_doc(int loc, int limit)
+{
+    if (loc + 5 > limit) return 0;
+    static const char begin_cs[6] = "\\begin";
+    for (int k = 0; k < 6; k++) {
+        if ((unsigned char)buffer[loc + k] != (unsigned char)begin_cs[k]) {
+            return 0;
+        }
+    }
+    return texeditor_buffer_matches_doc_arg(loc + 6, limit);
+}
+
+static int texeditor_token_is_begin_cs(halfword tok)
+{
+    if (tok < 4095) return 0;
+    halfword cs = tok - 4095;
+    if (cs < hashoffset || cs > hashtop) return 0;
+    if (cs >= 15526 && cs < 17626) return 0;
+    strnumber sn = hash[cs].v.RH;
+    if (sn <= 0 || sn >= strptr) return 0;
+    if (strstart[sn + 1] - strstart[sn] != 5) return 0;
+    return memcmp(&strpool[strstart[sn]], "begin", 5) == 0;
+}
 
 void texeditor_reset_preamble_capture_flags(int reset_c1_only)
 {
@@ -415,6 +494,7 @@ void texeditor_reset_preamble_capture_flags(int reset_c1_only)
         texeditor_c0_captured = 0;
     }
     texeditor_checkpoint1_post_preamble = 0;
+    texeditor_reset_big_switch_state();
 }
 
 /*
@@ -426,23 +506,15 @@ void texeditorsrctagonswitch(void)
     if (curinput.statefield != TEXEDITOR_TOKEN_LIST) {
         texeditor_tok_start_loc = (uint32_t)curinput.locfield;
         if (totalpages == 0 && !texeditor_c0_captured &&
+            texeditor_at_big_switch && texeditor_gxt_nested_depth == 0 &&
+            texeditor_in_futurelet == 0 && texeditor_exp_sp == 0 &&
             texeditor_is_worker_enabled() && texeditor_arena_is_initialized() &&
             inopen == 1 && inputptr <= inopen && scannerstatus == 0 &&
             curlevel == 1 && curgroup == 0 && condptr == TEXEDITOR_NULL &&
             !texeditor_vfs_is_aux_opened_out()) {
-            if (curinput.locfield + 15 <= curinput.limitfield) {
-                static const char begin_doc[16] = "\\begin{document}";
-                int match = 1;
-                for (int k = 0; k < 16; k++) {
-                    if ((unsigned char)buffer[curinput.locfield + k] != (unsigned char)begin_doc[k]) {
-                        match = 0;
-                        break;
-                    }
-                }
-                if (match) {
-                    texeditor_c0_captured = 1;
-                    texeditor_capture_checkpoint(0);
-                }
+            if (texeditor_buffer_matches_begin_doc((int)curinput.locfield, (int)curinput.limitfield)) {
+                texeditor_c0_captured = 1;
+                texeditor_capture_checkpoint(0);
             }
         }
         if (totalpages == 0 && !texeditor_checkpoint1_post_preamble &&
@@ -623,6 +695,25 @@ static inline int texeditor_is_user_token_in_frame(uint8_t idx_type,
 void texeditorsrctaggetnextstart(void)
 {
     if (iniversion) return;
+    if (totalpages == 0 && !texeditor_c0_captured &&
+        texeditor_at_big_switch && texeditor_gxt_nested_depth == 0 &&
+        texeditor_in_futurelet == 0 && texeditor_exp_sp == 0 &&
+        texeditor_is_worker_enabled() && texeditor_arena_is_initialized() &&
+        inopen == 1 && scannerstatus == 0 &&
+        curlevel == 1 && curgroup == 0 && condptr == TEXEDITOR_NULL &&
+        !texeditor_vfs_is_aux_opened_out() &&
+        curinput.statefield == TEXEDITOR_TOKEN_LIST &&
+        curinput.indexfield == TEXEDITOR_INDEX_BACKED_UP &&
+        curinput.locfield != TEXEDITOR_NULL &&
+        curinput.locfield >= memmin && curinput.locfield <= memmax &&
+        inputptr == 2 &&
+        inputstack[1].statefield != TEXEDITOR_TOKEN_LIST &&
+        inputstack[1].indexfield == 1 &&
+        texeditor_token_is_begin_cs(zmem[curinput.locfield].hh.v.LH) &&
+        texeditor_buffer_matches_doc_arg((int)inputstack[1].locfield, (int)inputstack[1].limitfield)) {
+        texeditor_c0_captured = 1;
+        texeditor_capture_checkpoint(0);
+    }
     if (curinput.statefield != TEXEDITOR_TOKEN_LIST) {
         texeditor_tok_start_loc = (uint32_t)curinput.locfield;
     } else {
@@ -656,6 +747,9 @@ void texeditorsrctaggetnextend(void)
                 uint32_t macro_off = 0; /* Direct reading from source file */
                 int is_cs = (curcs > 0 && curinput.locfield > (int)texeditor_tok_start_loc + 1) ? 1 : 0;
                 texeditor_cur_src_tag = TEXEDITOR_TAG_MAKE_EX(file_id, macro_off, char_off, is_cs);
+                if (file_id > 0 && (char_off > 0 || macro_off > 0)) {
+                    texeditor_last_user_src_tag = texeditor_cur_src_tag;
+                }
                 if (is_cs && texeditor_in_futurelet == 0) {
                     texeditor_last_cs = curcs;
                     texeditor_last_cs_offset = char_off;
@@ -730,6 +824,12 @@ void texeditorsrctaggetnextend(void)
             texeditor_cur_src_tag = TEXEDITOR_TAG_MAKE_EX(cur_fid, macro_off, frame_coff, 0);
         } else {
             texeditor_cur_src_tag = 0;
+        }
+        if (texeditor_cur_src_tag != 0 &&
+            TEXEDITOR_TAG_FILE_ID(texeditor_cur_src_tag) > 0 &&
+            (TEXEDITOR_TAG_CHAR_OFF(texeditor_cur_src_tag) > 0 ||
+             TEXEDITOR_TAG_MACRO_OFF(texeditor_cur_src_tag) > 0)) {
+            texeditor_last_user_src_tag = texeditor_cur_src_tag;
         }
     }
 }
@@ -1113,4 +1213,73 @@ void texeditorsrctagcleanboxend(void)
             texeditor_cur_group_id = texeditor_clean_box_stack[texeditor_clean_box_sp].group_id;
         }
     }
+}
+
+static uint64_t texeditor_find_first_list_tag(halfword p, int depth)
+{
+    if (texeditor_mem_src_tag == NULL || depth > 4) return 0;
+    int steps = 0;
+    while (p != TEXEDITOR_NULL && steps < 256) {
+        steps++;
+        if (p < memmin || p > memmax) break;
+        uint64_t tag = texeditor_mem_src_tag[p];
+        if (tag != 0 && TEXEDITOR_TAG_FILE_ID(tag) > 0 &&
+            (TEXEDITOR_TAG_CHAR_OFF(tag) > 0 || TEXEDITOR_TAG_MACRO_OFF(tag) > 0)) {
+            return tag;
+        }
+        if (p < himemmin) {
+            quarterword t = zmem[p].hh.b0;
+            if (t == 0 || t == 1) { /* hlist_node or vlist_node */
+                uint64_t sub = texeditor_find_first_list_tag(zmem[p + 5].hh.v.RH, depth + 1);
+                if (sub != 0) return sub;
+            }
+        }
+        p = zmem[p].hh.v.RH;
+    }
+    return 0;
+}
+
+void texeditorsrctagalignpush(void)
+{
+    if (iniversion) return;
+    uint32_t aid = texeditor_next_align_id++;
+    if (aid == 0 || aid >= 0x800000U) {
+        texeditor_next_align_id = 1;
+        aid = texeditor_next_align_id++;
+    }
+    if (texeditor_align_id_sp < TEXEDITOR_ALIGN_ID_STACK) {
+        texeditor_align_id_stack[texeditor_align_id_sp++] = aid;
+    }
+}
+
+void texeditorsrctagalignpop(void)
+{
+    if (iniversion) return;
+    if (texeditor_align_id_sp > 0) {
+        texeditor_align_id_sp--;
+    }
+}
+
+void texeditorsrctagaligncell(halfword u)
+{
+    if (iniversion || u == TEXEDITOR_NULL || u < memmin || u > memmax) return;
+    if (texeditor_mem_src_tag == NULL) texeditor_src_tag_init();
+    if (texeditor_mem_src_tag == NULL || texeditor_mem_role_group == NULL) return;
+
+    uint64_t cell_tag = texeditor_find_first_list_tag(zmem[u + 5].hh.v.RH, 0);
+    if (cell_tag == 0) {
+        if (texeditor_cur_src_tag != 0 &&
+            TEXEDITOR_TAG_FILE_ID(texeditor_cur_src_tag) > 0 &&
+            (TEXEDITOR_TAG_CHAR_OFF(texeditor_cur_src_tag) > 0 ||
+             TEXEDITOR_TAG_MACRO_OFF(texeditor_cur_src_tag) > 0)) {
+            cell_tag = texeditor_cur_src_tag;
+        } else {
+            cell_tag = texeditor_last_user_src_tag;
+        }
+    }
+    uint32_t aid = (texeditor_align_id_sp > 0)
+        ? texeditor_align_id_stack[texeditor_align_id_sp - 1]
+        : (0x800000U | ((uint32_t)alignptr & 0x7FFFFFU));
+    texeditor_mem_src_tag[u] = cell_tag;
+    texeditor_mem_role_group[u] = TEXEDITOR_RG_MAKE_EX(TEXEDITOR_ROLE_CELL, ++texeditor_next_group_id, aid);
 }

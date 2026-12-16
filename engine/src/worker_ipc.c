@@ -45,6 +45,16 @@ static int texeditor_sync_rebuild_max_pages(void)
     return cached;
 }
 
+static int texeditor_defer_aux_rebuild(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = getenv("TEXEDITOR_DEFER_AUX_REBUILD");
+        cached = (env && env[0] == '1') ? 1 : 0;
+    }
+    return cached;
+}
+
 static uint64_t texeditor_worker_now_ns(void)
 {
     return texeditor_monotonic_ns();
@@ -529,6 +539,115 @@ int texeditor_worker_retypeset_page(int target_page, double *out_retypeset_ms,
                                             out_retypeset_ms, out_restore_us, out_converged);
 }
 
+static const texeditor_display_list_t *texeditor_worker_reextract_page(int page)
+{
+    if (page < 1 || !texeditor_dl_has_page_summary(page)) {
+        return NULL;
+    }
+
+    double ff_us = 0.0;
+    if (page > 1 && !texeditor_checkpoint_is_valid(page)) {
+        if (texeditor_worker_fast_forward_to(page, &ff_us) != 0) {
+            return NULL;
+        }
+    }
+
+    double rb_us = 0.0;
+    if (texeditor_restore_checkpoint(page, &rb_us) != 0) {
+        return NULL;
+    }
+
+    const unsigned char saved_selector = selector;
+    const unsigned char saved_interaction = interaction;
+    volatile int aborted = 0;
+
+    texeditor_dl_begin_retypeset();
+    texeditor_pdf_set_discard_mode(1);
+    texeditor_reextract_only = 1;
+    texeditor_is_retypesetting = 1;
+    texeditor_retypeset_target_page = page;
+    texeditor_retypeset_converged = 0;
+    errorcount = 0;
+    history = 0;
+    haltingonerrorp = false;
+
+    if (setjmp(texeditor_retypeset_abort_env) == 0) {
+        texeditor_can_abort_jmp = 1;
+        if (setjmp(texeditor_main_control_done_env) == 0) {
+            maincontrol();
+        } else {
+            curlevel = 1;
+            curgroup = 0;
+            condptr = TEXEDITOR_NULL;
+            openparens = 0;
+        }
+    } else {
+        aborted = 1;
+    }
+
+    texeditor_can_abort_jmp = 0;
+    texeditor_is_retypesetting = 0;
+    texeditor_reextract_only = 0;
+    texeditor_pdf_set_discard_mode(0);
+
+    if (aborted) {
+        double abort_us = 0.0;
+        texeditor_restore_checkpoint(page, &abort_us);
+        texeditor_dl_abort_retypeset();
+    }
+
+    selector = saved_selector;
+    interaction = saved_interaction;
+    errorcount = 0;
+    history = 0;
+    haltingonerrorp = false;
+
+    return texeditor_get_page_display_list(page);
+}
+
+static const texeditor_display_list_t *texeditor_ensure_page_display_list(int page)
+{
+    const texeditor_display_list_t *dl = texeditor_get_page_display_list(page);
+    if (dl != NULL) return dl;
+    return texeditor_worker_reextract_page(page);
+}
+
+static void texeditor_emit_preview_location_json(FILE *out, int rc, int out_p,
+                                                 const texeditor_display_glyph_t *g,
+                                                 uint16_t fallback_fid, uint32_t char_off,
+                                                 int as_event)
+{
+    uint32_t g_coff = (rc == 0 && g) ? TEXEDITOR_TAG_CHAR_OFF(g->src_tag) : 0;
+    uint32_t g_moff = (rc == 0 && g) ? TEXEDITOR_TAG_MACRO_OFF(g->src_tag) : 0;
+    uint16_t out_fid = (rc == 0 && g) ? TEXEDITOR_TAG_FILE_ID(g->src_tag) : 0;
+    const char *out_fname = "";
+    if (rc == 0 && out_fid > 0 && out_fid <= (uint16_t)texeditor_vfs_file_count &&
+        texeditor_vfs_files[out_fid - 1].in_use) {
+        out_fname = texeditor_basename(texeditor_vfs_files[out_fid - 1].name);
+    }
+
+    texeditor_display_glyph_t zero_g;
+    if (!g) {
+        memset(&zero_g, 0, sizeof(zero_g));
+        g = &zero_g;
+    }
+
+    if (as_event) {
+        fprintf(out, "\n{\"event\":\"preview_location\",");
+    } else {
+        fprintf(out, "{");
+    }
+    fprintf(out,
+            "\"status\":%s,\"page\":%d,\"file_id\":%u,\"file\":\"%s\","
+            "\"x_sp\":%d,\"y_sp\":%d,\"width_sp\":%d,\"height_sp\":%d,\"depth_sp\":%d,"
+            "\"char_code\":%u,\"char_offset\":%u,\"macro_offset\":%u,\"role\":%u,\"group_id\":%u}",
+            (rc == 0 ? "\"ok\"" : "\"not_found\""), out_p,
+            (unsigned)out_fid, out_fname,
+            (int)g->x_sp, (int)g->y_sp, (int)g->width_sp, (int)g->height_sp, (int)g->depth_sp,
+            (unsigned)g->char_code, (unsigned)g_coff, (unsigned)g_moff,
+            (unsigned)g->role, (unsigned)g->group_id);
+}
+
 /*
  * Dispatch a single NDJSON worker command line.
  * Returns 1 if "exit" was requested, 0 otherwise.
@@ -548,29 +667,29 @@ int texeditor_worker_dispatch_line(const char *raw_line)
     }
 
     if (json_get_string(line_buf, "command", cmd, sizeof(cmd)) != 0) {
-        printf("{\"event\":\"error\",\"message\":\"missing command field\"}\n");
+        printf("\n{\"event\":\"error\",\"message\":\"missing command field\"}\n");
         fflush(stdout);
         return 0;
     }
 
     if (strcmp(cmd, "ping") == 0) {
             int total_pages = texeditor_get_total_pages();
-            printf("{\"event\":\"pong\",\"status\":\"ok\",\"pages\":%d,\"total_pages\":%d}\n", total_pages, total_pages);
+            printf("\n{\"event\":\"pong\",\"status\":\"ok\",\"pages\":%d,\"total_pages\":%d}\n", total_pages, total_pages);
             fflush(stdout);
         } else if (strcmp(cmd, "get_status") == 0) {
             int total_pages = texeditor_get_total_pages();
-            printf("{\"event\":\"status\",\"status\":\"ready\",\"pages\":%d,\"total_pages\":%d,\"arena_used_kb\":%zu,\"total_checkpoints\":%d,\"allocated_checkpoints\":%d,\"max_pages\":%d,\"edit_log_len\":%u}\n",
+            printf("\n{\"event\":\"status\",\"status\":\"ready\",\"pages\":%d,\"total_pages\":%d,\"arena_used_kb\":%zu,\"total_checkpoints\":%d,\"allocated_checkpoints\":%d,\"loaded_display_lists\":%d,\"max_pages\":%d,\"edit_log_len\":%u}\n",
                    total_pages, total_pages, texeditor_arena_used_size / 1024, texeditor_total_checkpoints,
-                   texeditor_get_allocated_checkpoints(), TEXEDITOR_MAX_CHECKPOINTS,
+                   texeditor_get_allocated_checkpoints(), texeditor_dl_get_loaded_cache_count(), TEXEDITOR_MAX_CHECKPOINTS,
                    (unsigned)texeditor_dl_get_edit_seq());
             fflush(stdout);
         } else if (strcmp(cmd, "get_page") == 0) {
             int page = 1;
             json_get_int(line_buf, "page", &page);
             if (page < 1) page = 1;
-            const texeditor_display_list_t *dl = texeditor_get_page_display_list(page);
+            const texeditor_display_list_t *dl = texeditor_ensure_page_display_list(page);
             int total_pages = texeditor_get_total_pages();
-            printf("{\"event\":\"page\",\"page\":%d,\"pages\":%d,\"total_pages\":%d,\"display_list\":", page, total_pages, total_pages);
+            printf("\n{\"event\":\"page\",\"page\":%d,\"pages\":%d,\"total_pages\":%d,\"display_list\":", page, total_pages, total_pages);
             texeditor_serialize_display_list_json_compact(stdout, dl);
             printf("}\n");
             fflush(stdout);
@@ -591,9 +710,10 @@ int texeditor_worker_dispatch_line(const char *raw_line)
             int vfs_idx = texeditor_vfs_find_file(file_name);
             int patched = 0;
             int has_real_edit = 0;
-            int offset = -1, del_len = 0;
+            int offset = -1, del_len = 0, cursor_off = -1;
             json_get_int(line_buf, "offset", &offset);
             json_get_int(line_buf, "length", &del_len);
+            json_get_int(line_buf, "cursor_offset", &cursor_off);
             if (del_len < 0) del_len = 0;
 
             /* Check if full content is provided; if so, diff against existing VFS buffer
@@ -693,19 +813,22 @@ int texeditor_worker_dispatch_line(const char *raw_line)
             int allow_sync_full_rebuild =
                 (base_total_pages <= sync_max_pages &&
                  total_pages <= sync_max_pages);
+            int allow_sync_aux_rebuild = allow_sync_full_rebuild && !texeditor_defer_aux_rebuild();
+            int needs_aux_rebuild = (texeditor_last_edit_aux_changed ||
+                (texeditor_is_pdf_mode() && texeditor_pdf_last_edit_needs_c0_rebuild()));
+            int needs_page_count_rebuild =
+                (texeditor_is_pdf_mode() && texeditor_pdf_last_edit_page_count_mismatch());
             const char *reconcile_reason = "none";
-            if (rc == 0 && !allow_sync_full_rebuild) {
-                if (texeditor_last_edit_aux_changed ||
-                    (texeditor_is_pdf_mode() && texeditor_pdf_last_edit_needs_c0_rebuild())) {
+            if (rc == 0) {
+                if (needs_aux_rebuild && !allow_sync_aux_rebuild) {
                     reconcile_reason = "aux_changed";
-                } else if (texeditor_is_pdf_mode() && texeditor_pdf_last_edit_page_count_mismatch()) {
+                } else if (needs_page_count_rebuild && !allow_sync_full_rebuild) {
                     reconcile_reason = "page_count";
                 }
             }
 
             if (rc == 0 && texeditor_is_pdf_mode()) {
-                if (allow_sync_full_rebuild &&
-                    (texeditor_last_edit_aux_changed || texeditor_pdf_last_edit_needs_c0_rebuild()) &&
+                if (allow_sync_aux_rebuild && needs_aux_rebuild &&
                     texeditor_has_c0_checkpoint()) {
                     int c0_passes = 0;
                     uint64_t tc0_start = texeditor_worker_now_ns();
@@ -720,7 +843,7 @@ int texeditor_worker_dispatch_line(const char *raw_line)
                         rc = -1;
                         converged = 1;
                     }
-                } else if (allow_sync_full_rebuild && texeditor_pdf_last_edit_page_count_mismatch()) {
+                } else if (allow_sync_full_rebuild && needs_page_count_rebuild) {
                     int min_dirty = rollback_page;
                     int lowest_active = texeditor_pdf_get_lowest_active_delta_page();
                     if (lowest_active > 0 && lowest_active < min_dirty) {
@@ -745,7 +868,7 @@ int texeditor_worker_dispatch_line(const char *raw_line)
                         pdf_mode = "delta";
                     }
                 }
-            } else if (rc == 0 && allow_sync_full_rebuild &&
+            } else if (rc == 0 && allow_sync_aux_rebuild &&
                        texeditor_last_edit_aux_changed && texeditor_has_c0_checkpoint()) {
                 int c0_passes = 0;
                 uint64_t tc0_start = texeditor_worker_now_ns();
@@ -791,6 +914,20 @@ int texeditor_worker_dispatch_line(const char *raw_line)
             } else {
                 printf("null");
             }
+            if (rc == 0 && cursor_off >= 0 && vfs_idx >= 0) {
+                int pl_page = 0;
+                texeditor_display_glyph_t pl_g;
+                memset(&pl_g, 0, sizeof(pl_g));
+                int pl_rc = texeditor_find_glyph_by_offset_pref(
+                    target_retypeset_page, (uint16_t)(vfs_idx + 1), (uint32_t)cursor_off,
+                    target_retypeset_page, 0, 0, &pl_page, &pl_g);
+                if (pl_rc == 0) {
+                    printf(",\"preview_location\":");
+                    texeditor_emit_preview_location_json(
+                        stdout, pl_rc, pl_page > 0 ? pl_page : target_retypeset_page,
+                        &pl_g, (uint16_t)(vfs_idx + 1), (uint32_t)cursor_off, 0);
+                }
+            }
             printf("}\n");
             fflush(stdout);
             free(delta_b64);
@@ -817,19 +954,22 @@ int texeditor_worker_dispatch_line(const char *raw_line)
             int allow_sync_full_rebuild =
                 (base_total_pages <= sync_max_pages &&
                  total_pages <= sync_max_pages);
+            int allow_sync_aux_rebuild = allow_sync_full_rebuild && !texeditor_defer_aux_rebuild();
+            int needs_aux_rebuild = (texeditor_last_edit_aux_changed ||
+                (texeditor_is_pdf_mode() && texeditor_pdf_last_edit_needs_c0_rebuild()));
+            int needs_page_count_rebuild =
+                (texeditor_is_pdf_mode() && texeditor_pdf_last_edit_page_count_mismatch());
             const char *reconcile_reason = "none";
-            if (rc == 0 && !allow_sync_full_rebuild) {
-                if (texeditor_last_edit_aux_changed ||
-                    (texeditor_is_pdf_mode() && texeditor_pdf_last_edit_needs_c0_rebuild())) {
+            if (rc == 0) {
+                if (needs_aux_rebuild && !allow_sync_aux_rebuild) {
                     reconcile_reason = "aux_changed";
-                } else if (texeditor_is_pdf_mode() && texeditor_pdf_last_edit_page_count_mismatch()) {
+                } else if (needs_page_count_rebuild && !allow_sync_full_rebuild) {
                     reconcile_reason = "page_count";
                 }
             }
 
             if (rc == 0 && texeditor_is_pdf_mode()) {
-                if (allow_sync_full_rebuild &&
-                    (texeditor_last_edit_aux_changed || texeditor_pdf_last_edit_needs_c0_rebuild()) &&
+                if (allow_sync_aux_rebuild && needs_aux_rebuild &&
                     texeditor_has_c0_checkpoint()) {
                     int c0_passes = 0;
                     uint64_t tc0_start = texeditor_worker_now_ns();
@@ -844,7 +984,7 @@ int texeditor_worker_dispatch_line(const char *raw_line)
                         rc = -1;
                         converged = 1;
                     }
-                } else if (allow_sync_full_rebuild && texeditor_pdf_last_edit_page_count_mismatch()) {
+                } else if (allow_sync_full_rebuild && needs_page_count_rebuild) {
                     int min_dirty = page;
                     int lowest_active = texeditor_pdf_get_lowest_active_delta_page();
                     if (lowest_active > 0 && lowest_active < min_dirty) {
@@ -869,7 +1009,7 @@ int texeditor_worker_dispatch_line(const char *raw_line)
                         pdf_mode = "delta";
                     }
                 }
-            } else if (rc == 0 && allow_sync_full_rebuild &&
+            } else if (rc == 0 && allow_sync_aux_rebuild &&
                        texeditor_last_edit_aux_changed && texeditor_has_c0_checkpoint()) {
                 int c0_passes = 0;
                 uint64_t tc0_start = texeditor_worker_now_ns();
@@ -925,6 +1065,7 @@ int texeditor_worker_dispatch_line(const char *raw_line)
             json_get_int32(line_buf, "x_sp", &x_sp);
             json_get_int32(line_buf, "y_sp", &y_sp);
 
+            texeditor_ensure_page_display_list(page);
             texeditor_hit_result_t hit;
             int rc = texeditor_hit_test_resolved(page, x_sp, y_sp, &hit);
 
@@ -934,30 +1075,16 @@ int texeditor_worker_dispatch_line(const char *raw_line)
                 file_name_hit = texeditor_basename(texeditor_vfs_files[hit.file_id - 1].name);
             }
 
-            texeditor_math_ast_node_t ast_node;
-            memset(&ast_node, 0, sizeof(ast_node));
-            int has_ast = 0;
-            if (rc == 0 && (hit.char_offset > 0 || hit.macro_offset > 0)) {
-                uint32_t probe = (hit.char_offset > 0) ? hit.char_offset : hit.macro_offset;
-                if (texeditor_find_math_ast_at_offset(page, hit.file_id, probe, &ast_node) == 0) {
-                    has_ast = 1;
-                }
-            }
-
-            printf("{\"event\":\"source_location\",\"page\":%d,\"status\":%s,\"file_id\":%u,\"file\":\"%s\","
+            printf("\n{\"event\":\"source_location\",\"page\":%d,\"status\":%s,\"file_id\":%u,\"file\":\"%s\","
                    "\"char_offset\":%u,\"macro_offset\":%u,\"cursor_offset\":%u,\"token_end\":%u,\"caret_side\":\"%s\","
                    "\"item_x_sp\":%d,\"item_y_sp\":%d,\"item_width_sp\":%d,\"item_height_sp\":%d,\"item_depth_sp\":%d,"
-                   "\"role\":%u,\"group_id\":%u,\"ast_node_id\":%u,\"parent_ast_id\":%u,\"slot_start_offset\":%u,\"slot_end_offset\":%u}\n",
+                   "\"role\":%u,\"group_id\":%u}\n",
                    page, (rc == 0 ? "\"ok\"" : "\"not_found\""), (unsigned)hit.file_id, file_name_hit,
                    (unsigned)hit.char_offset, (unsigned)hit.macro_offset,
                    (unsigned)hit.cursor_offset, (unsigned)hit.token_end,
                    (hit.is_after ? "after" : "before"),
                    (int)hit.x_sp, (int)hit.y_sp, (int)hit.width_sp, (int)hit.height_sp, (int)hit.depth_sp,
-                   (unsigned)hit.role, (unsigned)hit.group_id,
-                   has_ast ? (unsigned)ast_node.node_id : 0U,
-                   has_ast ? (unsigned)ast_node.parent_id : 0U,
-                   has_ast ? (unsigned)ast_node.start_offset : 0U,
-                   has_ast ? (unsigned)ast_node.end_offset : 0U);
+                   (unsigned)hit.role, (unsigned)hit.group_id);
             fflush(stdout);
         } else if (strcmp(cmd, "sync_to_preview") == 0) {
             int page = 0;
@@ -982,6 +1109,17 @@ int texeditor_worker_dispatch_line(const char *raw_line)
                 }
             }
 
+            if (page > 0) {
+                texeditor_ensure_page_display_list(page);
+            }
+            if (char_off > 0) {
+                int cands[3];
+                int ncands = texeditor_dl_find_candidate_pages((uint16_t)fid, (uint32_t)char_off, cands, 3);
+                if (ncands > 0 && texeditor_get_page_display_list(cands[0]) == NULL) {
+                    texeditor_ensure_page_display_list(cands[0]);
+                }
+            }
+
             int out_p = 0;
             texeditor_display_glyph_t g;
             memset(&g, 0, sizeof(g));
@@ -989,40 +1127,9 @@ int texeditor_worker_dispatch_line(const char *raw_line)
                                                          prefer_page, (int32_t)prefer_x_sp,
                                                          (int32_t)prefer_y_sp, &out_p, &g);
 
-            uint32_t g_coff = (rc == 0) ? TEXEDITOR_TAG_CHAR_OFF(g.src_tag) : 0;
-            uint32_t g_moff = (rc == 0) ? TEXEDITOR_TAG_MACRO_OFF(g.src_tag) : 0;
-            uint16_t out_fid = (rc == 0) ? TEXEDITOR_TAG_FILE_ID(g.src_tag) : 0;
-            const char *out_fname = "";
-            if (rc == 0 && out_fid > 0 && out_fid <= (uint16_t)texeditor_vfs_file_count &&
-                texeditor_vfs_files[out_fid - 1].in_use) {
-                out_fname = texeditor_basename(texeditor_vfs_files[out_fid - 1].name);
-            }
-
-            texeditor_math_ast_node_t ast_node;
-            memset(&ast_node, 0, sizeof(ast_node));
-            int has_ast = 0;
-            if (rc == 0) {
-                uint16_t ast_fid = (out_fid > 0) ? out_fid : (uint16_t)fid;
-                if (char_off > 0 &&
-                    texeditor_find_math_ast_at_offset(out_p > 0 ? out_p : page, ast_fid, (uint32_t)char_off, &ast_node) == 0) {
-                    has_ast = 1;
-                } else if ((g_coff > 0 || g_moff > 0) &&
-                           texeditor_find_math_ast_at_offset(out_p > 0 ? out_p : page, ast_fid,
-                                                             g_coff > 0 ? g_coff : g_moff, &ast_node) == 0) {
-                    has_ast = 1;
-                }
-            }
-
-            printf("{\"event\":\"preview_location\",\"status\":%s,\"page\":%d,\"file_id\":%u,\"file\":\"%s\",\"x_sp\":%d,\"y_sp\":%d,\"width_sp\":%d,\"height_sp\":%d,\"depth_sp\":%d,\"char_code\":%u,\"char_offset\":%u,\"macro_offset\":%u,\"role\":%u,\"group_id\":%u,\"ast_node_id\":%u,\"parent_ast_id\":%u,\"slot_start_offset\":%u,\"slot_end_offset\":%u}\n",
-                   (rc == 0 ? "\"ok\"" : "\"not_found\""), out_p,
-                   (unsigned)out_fid, out_fname,
-                   (int)g.x_sp, (int)g.y_sp, (int)g.width_sp, (int)g.height_sp, (int)g.depth_sp,
-                   (unsigned)g.char_code, (unsigned)g_coff, (unsigned)g_moff,
-                   (unsigned)g.role, (unsigned)g.group_id,
-                   has_ast ? (unsigned)ast_node.node_id : 0U,
-                   has_ast ? (unsigned)ast_node.parent_id : 0U,
-                   has_ast ? (unsigned)ast_node.start_offset : 0U,
-                   has_ast ? (unsigned)ast_node.end_offset : 0U);
+            texeditor_emit_preview_location_json(
+                stdout, rc, out_p > 0 ? out_p : page, &g, (uint16_t)fid, (uint32_t)char_off, 1);
+            printf("\n");
             fflush(stdout);
         } else if (strcmp(cmd, "warm_checkpoint") == 0) {
             int page = 1;
@@ -1046,16 +1153,44 @@ int texeditor_worker_dispatch_line(const char *raw_line)
                 }
             }
             double warm_ms = (double)(texeditor_worker_now_ns() - t_w0) / 1000000.0;
-            printf("{\"event\":\"checkpoint_warmed\",\"page\":%d,\"status\":%s,\"warm_ms\":%.2f,\"restore_us\":%.1f,\"already_warm\":%s}\n",
+            printf("\n{\"event\":\"checkpoint_warmed\",\"page\":%d,\"status\":%s,\"warm_ms\":%.2f,\"restore_us\":%.1f,\"already_warm\":%s}\n",
                    page, (rc == 0 ? "\"ok\"" : "\"error\""), warm_ms, restore_us,
                    already_warm ? "true" : "false");
             fflush(stdout);
+        } else if (strcmp(cmd, "reconcile_c0") == 0) {
+            int target_page = 1;
+            json_get_int(line_buf, "target_page", &target_page);
+            if (target_page < 1) target_page = 1;
+
+            int c0_passes = 0;
+            double restore_us = 0.0;
+            uint64_t t_rec0 = texeditor_worker_now_ns();
+            int rc = texeditor_has_c0_checkpoint()
+                ? texeditor_worker_run_c0_fixed_point(&c0_passes, &restore_us)
+                : -1;
+            double reconcile_ms = (double)(texeditor_worker_now_ns() - t_rec0) / 1000000.0;
+
+            int total_pages = texeditor_get_total_pages();
+            if (total_pages < 1) total_pages = 1;
+            if (target_page > total_pages) target_page = total_pages;
+
+            const texeditor_display_list_t *dl = (rc == 0) ? texeditor_get_page_display_list(target_page) : NULL;
+            printf("\n{\"event\":\"reconcile_done\",\"status\":%s,\"page\":%d,\"pages\":%d,\"total_pages\":%d,\"passes\":%d,\"reconcile_ms\":%.2f,\"restore_us\":%.1f,\"invalidate_from_page\":1,\"display_list\":",
+                   (rc == 0 ? "\"ok\"" : "\"error\""),
+                   target_page, total_pages, total_pages, c0_passes, reconcile_ms, restore_us);
+            if (dl) {
+                texeditor_serialize_display_list_json_compact(stdout, dl);
+            } else {
+                printf("null");
+            }
+            printf("}\n");
+            fflush(stdout);
     } else if (strcmp(cmd, "exit") == 0) {
-        printf("{\"event\":\"bye\",\"status\":\"ok\"}\n");
+        printf("\n{\"event\":\"bye\",\"status\":\"ok\"}\n");
         fflush(stdout);
         return 1;
     } else {
-        printf("{\"event\":\"error\",\"message\":\"unknown command: %s\"}\n", cmd);
+        printf("\n{\"event\":\"error\",\"message\":\"unknown command: %s\"}\n", cmd);
         fflush(stdout);
     }
     return 0;

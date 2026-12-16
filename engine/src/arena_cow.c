@@ -156,6 +156,7 @@ static uint64_t texeditor_page_last_write_epoch[TEXEDITOR_MAX_ARENA_PAGES];
 
 /* Retypeset & Rollback Control */
 int         texeditor_is_retypesetting = 0;
+int         texeditor_reextract_only = 0;
 static int  texeditor_retypeset_target_page = 0;
 static int  texeditor_retypeset_done = 0;
 static int  texeditor_convergence_halt = 0;
@@ -2689,26 +2690,41 @@ int texeditor_restore_checkpoint(int target_page, double *out_latency_us)
         texeditor_vfs_seek_slot(tgt_cp->vfs_slot, tgt_cp->vfs_byte_offset);
         texeditor_vfs_input_slots[tgt_cp->vfs_slot].line_start_offset = tgt_cp->vfs_line_start_offset;
 
-        if (curinput.statefield != 0 &&
-            (int)curinput.indexfield == tgt_cp->vfs_slot &&
+        instaterecord *file_in = NULL;
+        int file_in_on_stack = 0;
+        if (curinput.statefield != 0 && (int)curinput.indexfield == tgt_cp->vfs_slot) {
+            file_in = &curinput;
+        } else if (target_page == 0 &&
+                   curinput.statefield == 0 &&
+                   inputptr >= 2 &&
+                   inputstack[inputptr - 1].statefield != 0 &&
+                   (int)inputstack[inputptr - 1].indexfield == tgt_cp->vfs_slot) {
+            file_in = &inputstack[inputptr - 1];
+            file_in_on_stack = 1;
+        }
+
+        if (file_in != NULL &&
             tgt_cp->vfs_file_idx >= 0 &&
             tgt_cp->vfs_file_idx < texeditor_vfs_file_count) {
 
-            if (curinput.locfield == curinput.startfield && curinput.statefield == TEXEDITOR_NEW_LINE_STATE) {
+            if (file_in->locfield == file_in->startfield && file_in->statefield == TEXEDITOR_NEW_LINE_STATE) {
                 /* Checkpoint was captured at the very start of a fresh input line (e.g., C_1).
                  * Rewind VFS to the start of that line and mark buffer line exhausted so
                  * getnext() immediately calls inputln() to read the updated line! */
                 texeditor_vfs_seek_slot(tgt_cp->vfs_slot, tgt_cp->vfs_line_start_offset);
-                curinput.locfield = curinput.limitfield + 1;
-                first = curinput.startfield;
+                if (file_in_on_stack) {
+                    texeditor_cow_touch_addr_for_cp(tgt_cp, file_in, preserve_earlier_chain);
+                }
+                file_in->locfield = file_in->limitfield + 1;
+                first = file_in->startfield;
                 line = tgt_cp->src_line - 1;
-            } else if (curinput.locfield <= curinput.limitfield) {
+            } else if (file_in->locfield <= file_in->limitfield) {
                 /* Checkpoint was captured mid-line; refresh buffer[startfield..limitfield]
                  * from VFS line_start_offset so edits on that line are visible. */
                 const texeditor_vfs_file_t *vf = &texeditor_vfs_files[tgt_cp->vfs_file_idx];
                 size_t pos = tgt_cp->vfs_line_start_offset;
                 if (vf->in_use && pos <= vf->len) {
-                    int b_idx = (int)curinput.startfield;
+                    int b_idx = (int)file_in->startfield;
                     texeditor_cow_touch_addr_for_cp(tgt_cp, &buffer[b_idx], preserve_earlier_chain);
                     while (pos < vf->len && b_idx + 2 < bufsize) {
                         uint8_t c = vf->data[pos++];
@@ -2720,18 +2736,21 @@ int texeditor_restore_checkpoint(int target_page, double *out_latency_us)
                         buffer[b_idx++] = (ASCIIcode)c;
                     }
                     texeditor_cow_touch_addr_for_cp(tgt_cp, &buffer[b_idx], preserve_earlier_chain);
-                    while (b_idx > (int)curinput.startfield &&
+                    while (b_idx > (int)file_in->startfield &&
                            (buffer[b_idx - 1] == ' ' || buffer[b_idx - 1] == '\t')) {
                         b_idx--;
                     }
                     last = b_idx;
-                    curinput.limitfield = last;
-                    if (zeqtb[TEXEDITOR_EQTB_ENDLINECHAR].cint < 0 || zeqtb[TEXEDITOR_EQTB_ENDLINECHAR].cint > 255) {
-                        curinput.limitfield--;
-                    } else {
-                        buffer[curinput.limitfield] = (ASCIIcode)zeqtb[TEXEDITOR_EQTB_ENDLINECHAR].cint;
+                    if (file_in_on_stack) {
+                        texeditor_cow_touch_addr_for_cp(tgt_cp, file_in, preserve_earlier_chain);
                     }
-                    first = curinput.limitfield + 1;
+                    file_in->limitfield = last;
+                    if (zeqtb[TEXEDITOR_EQTB_ENDLINECHAR].cint < 0 || zeqtb[TEXEDITOR_EQTB_ENDLINECHAR].cint > 255) {
+                        file_in->limitfield--;
+                    } else {
+                        buffer[file_in->limitfield] = (ASCIIcode)zeqtb[TEXEDITOR_EQTB_ENDLINECHAR].cint;
+                    }
+                    first = file_in->limitfield + 1;
                     texeditor_vfs_seek_slot(tgt_cp->vfs_slot, pos);
                     texeditor_vfs_input_slots[tgt_cp->vfs_slot].line_start_offset = tgt_cp->vfs_line_start_offset;
                 }
@@ -2770,6 +2789,7 @@ int texeditor_restore_checkpoint(int target_page, double *out_latency_us)
     /* 5. Set active checkpoint and re-protect Arena pages */
     texeditor_active_checkpoint = target_page;
     texeditor_last_captured_shipped_page = (target_page > 0) ? (target_page - 1) : 0;
+    texeditor_reset_big_switch_state();
     if (target_page == 0) {
         texeditor_reset_preamble_capture_flags(1);
     }
@@ -3111,6 +3131,11 @@ void texeditor_arena_on_after_output(void)
 
         /* Re-typeset pass: we just finished re-typesetting target page! */
         if (shipped_page == texeditor_retypeset_target_page) {
+            if (texeditor_reextract_only) {
+                texeditor_reextract_only = 0;
+                texeditor_convergence_halt = 1;
+                longjmp(texeditor_main_control_done_env, 1);
+            }
             if (texeditor_pdf_in_delta_mode()) {
                 texeditor_pdf_on_shipout_delta_page(shipped_page);
             }

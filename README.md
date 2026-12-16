@@ -2,6 +2,8 @@
 
 This repository contains the **open-source Corresponding Source** for the TeXEditor incremental `pdfTeX` engine and WebAssembly compiler targets (`pdftex`, `pdftex.wasm`, and `bibtex.wasm`).
 
+> **Try the live web app:** https://texeditor-web.texeditor-beta.workers.dev/
+
 ## What Is Included
 
 ```text

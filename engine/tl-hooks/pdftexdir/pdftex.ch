@@ -185,6 +185,24 @@ texeditor_src_tag_exp_end;
 end
 @z
 
+@x pdftex.web l.9198 - TeXEditor track nested expansion inside get_x_token for C_0 capture
+if cur_cmd>=call then
+  if cur_cmd<end_template then macro_call
+  else  begin cur_cs:=frozen_endv; cur_cmd:=endv;
+    goto done; {|cur_chr=null_list|}
+    end
+else expand;
+@y
+if cur_cmd>=call then
+  if cur_cmd<end_template then
+    begin texeditor_gxt_nested_begin; macro_call; texeditor_gxt_nested_end; end
+  else  begin cur_cs:=frozen_endv; cur_cmd:=endv;
+    goto done; {|cur_chr=null_list|}
+    end
+else
+  begin texeditor_gxt_nested_begin; expand; texeditor_gxt_nested_end; end;
+@z
+
 @x pdftex.web l.9343 - TeXEditor source tag hook on macro_call
 begin save_scanner_status:=scanner_status; save_warning_index:=warning_index;
 warning_index:=cur_cs; ref_count:=cur_chr; r:=link(ref_count); n:=0;
@@ -663,6 +681,47 @@ left_noad,right_noad: begin texeditor_src_tag_mlist_enter(q);
 style_node: @<Change the current style and |goto delete_q|@>;
 @z
 
+@x pdftex.web l.23418 - TeXEditor track halign nesting stack
+info(p+4):=cur_head; link(p+4):=cur_tail;
+info(p+5):=cur_pre_head; link(p+5):=cur_pre_tail;
+align_ptr:=p;
+cur_head:=get_avail;
+@y
+info(p+4):=cur_head; link(p+4):=cur_tail;
+info(p+5):=cur_pre_head; link(p+5):=cur_pre_tail;
+align_ptr:=p;
+texeditor_src_tag_align_push;
+cur_head:=get_avail;
+@z
+
+@x pdftex.web l.23434 - TeXEditor pop halign nesting stack
+cur_align:=info(p); align_ptr:=link(p);
+free_node(p,align_stack_node_size);
+end;
+@y
+cur_align:=info(p); align_ptr:=link(p);
+texeditor_src_tag_align_pop;
+free_node(p,align_stack_node_size);
+end;
+@z
+
+@x pdftex.web l.23803 - TeXEditor tag halign cell box with TEXEDITOR_ROLE_CELL
+begin if mode=-hmode then
+  begin adjust_tail:=cur_tail; pre_adjust_tail:=cur_pre_tail;
+  u:=hpack(link(head),natural); w:=width(u);
+  cur_tail:=adjust_tail; adjust_tail:=null;
+  cur_pre_tail:=pre_adjust_tail; pre_adjust_tail:=null;
+  end
+@y
+begin if mode=-hmode then
+  begin adjust_tail:=cur_tail; pre_adjust_tail:=cur_pre_tail;
+  u:=hpack(link(head),natural); w:=width(u);
+  texeditor_src_tag_align_cell(u);
+  cur_tail:=adjust_tail; adjust_tail:=null;
+  cur_pre_tail:=pre_adjust_tail; pre_adjust_tail:=null;
+  end
+@z
+
 @x pdftex.web l.26333 - TeXEditor snapshot word source tags before hyphenate reconstitutes
 q:=link(hb); link(hb):=null; r:=link(ha); link(ha):=null; bchar:=hyf_bchar;
 @y
@@ -744,6 +803,12 @@ end
 pop_nest; build_page;
 @y
 pop_nest; texeditor_after_output; build_page;
+@z
+
+@x pdftex.web l.28756 - TeXEditor mark top-level main_control big_switch for C_0 capture
+big_switch: get_x_token;@/
+@y
+big_switch: texeditor_big_switch_enter; get_x_token; texeditor_big_switch_leave;@/
 @z
 
 @x pdftex.web l.30765 - TeXEditor tag the math_char field filled by scan_math

@@ -178,6 +178,9 @@ with this program.  If not, see <http://www.gnu.org/licenses/>.
 @define procedure texeditorsrctagmlistbegin;
 @define procedure texeditorsrctagmlistend;
 @define procedure texeditormathnextrole();
+@define procedure texeditorsrctagalignpush;
+@define procedure texeditorsrctagalignpop;
+@define procedure texeditorsrctagaligncell();
 @define procedure texeditoronjumpout;
 @define function texeditorispdfmode;
 @define function texeditorpdfindeltamode;
@@ -188,6 +191,10 @@ with this program.  If not, see <http://www.gnu.org/licenses/>.
 @define function texeditorpdfgetpageparentid();
 @define procedure texeditorpdfsetpageparentid();
 @define procedure texeditorafterfinishpdf();
+@define procedure texeditorbigswitchenter;
+@define procedure texeditorbigswitchleave;
+@define procedure texeditorgxtnestedbegin;
+@define procedure texeditorgxtnestedend;
 
 { end of pdftex.defines }
 { vim: set syntax=web : }

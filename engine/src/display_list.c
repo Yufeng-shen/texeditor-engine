@@ -50,6 +50,144 @@ static int texeditor_page_cache_valid[TEXEDITOR_MAX_CACHED_PAGES];
 
 typedef struct {
     uint16_t file_id;
+    uint32_t min_offset;
+    uint32_t max_offset;
+} texeditor_page_file_span_t;
+
+typedef struct {
+    uint8_t valid;
+    uint8_t span_count;
+    uint32_t applied_edit_seq;
+    texeditor_page_file_span_t spans[TEXEDITOR_PAGE_SUMMARY_MAX_FILES];
+} texeditor_page_summary_t;
+
+static texeditor_page_summary_t texeditor_page_summary[TEXEDITOR_MAX_CACHED_PAGES];
+static uint64_t texeditor_page_lru_tick[TEXEDITOR_MAX_CACHED_PAGES];
+static uint64_t texeditor_page_lru_clock = 0;
+static int texeditor_page_cache_loaded_count = 0;
+static int texeditor_dl_lru_max_pages = -1;
+
+static int texeditor_dl_resolve_lru_cap(void)
+{
+    if (texeditor_dl_lru_max_pages < 0) {
+        int cap = TEXEDITOR_DL_LRU_DEFAULT_PAGES;
+        const char *env = getenv("TEXEDITOR_DL_LRU_MAX_PAGES");
+        if (env && *env) {
+            int parsed = atoi(env);
+            if (parsed >= 2 && parsed <= TEXEDITOR_MAX_CACHED_PAGES) {
+                cap = parsed;
+            }
+        }
+        texeditor_dl_lru_max_pages = cap;
+    }
+    return texeditor_dl_lru_max_pages;
+}
+
+void texeditor_dl_set_lru_cap(int max_pages)
+{
+    if (max_pages >= 2 && max_pages <= TEXEDITOR_MAX_CACHED_PAGES) {
+        texeditor_dl_lru_max_pages = max_pages;
+    }
+}
+
+int texeditor_dl_get_loaded_cache_count(void)
+{
+    return texeditor_page_cache_loaded_count;
+}
+
+int texeditor_dl_has_page_summary(int page_num)
+{
+    if (page_num < 1 || page_num >= TEXEDITOR_MAX_CACHED_PAGES) return 0;
+    return texeditor_page_summary[page_num].valid != 0;
+}
+
+static void texeditor_dl_free_slot_buffers(texeditor_display_list_t *dl)
+{
+    if (!dl) return;
+    free(dl->glyphs);
+    free(dl->rules);
+    free(dl->specials);
+    free(dl->cells);
+    memset(dl, 0, sizeof(*dl));
+}
+
+static void texeditor_dl_summary_record_offset(texeditor_page_summary_t *sum, uint16_t fid, uint32_t off)
+{
+    if (!sum || fid == 0 || off == 0) return;
+    for (uint8_t i = 0; i < sum->span_count; i++) {
+        if (sum->spans[i].file_id == fid) {
+            if (off < sum->spans[i].min_offset) sum->spans[i].min_offset = off;
+            if (off > sum->spans[i].max_offset) sum->spans[i].max_offset = off;
+            return;
+        }
+    }
+    if (sum->span_count < TEXEDITOR_PAGE_SUMMARY_MAX_FILES) {
+        sum->spans[sum->span_count].file_id = fid;
+        sum->spans[sum->span_count].min_offset = off;
+        sum->spans[sum->span_count].max_offset = off;
+        sum->span_count++;
+    }
+}
+
+static void texeditor_dl_update_summary_from_dl(int page_num, const texeditor_display_list_t *dl)
+{
+    if (page_num < 1 || page_num >= TEXEDITOR_MAX_CACHED_PAGES || !dl) return;
+    texeditor_page_summary_t *sum = &texeditor_page_summary[page_num];
+    memset(sum, 0, sizeof(*sum));
+    sum->valid = 1;
+    sum->applied_edit_seq = dl->applied_edit_seq;
+
+    for (size_t i = 0; i < dl->glyph_count; i++) {
+        uint64_t tag = dl->glyphs[i].src_tag;
+        if (tag == 0) continue;
+        uint16_t fid = TEXEDITOR_TAG_FILE_ID(tag);
+        uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(tag);
+        uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(tag);
+        texeditor_dl_summary_record_offset(sum, fid, coff > 0 ? coff : moff);
+    }
+    for (size_t i = 0; i < dl->rule_count; i++) {
+        uint64_t tag = dl->rules[i].src_tag;
+        if (tag == 0) continue;
+        uint16_t fid = TEXEDITOR_TAG_FILE_ID(tag);
+        uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(tag);
+        uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(tag);
+        texeditor_dl_summary_record_offset(sum, fid, coff > 0 ? coff : moff);
+    }
+    for (size_t i = 0; i < dl->cell_count; i++) {
+        const texeditor_align_cell_t *c = &dl->cells[i];
+        if (c->file_id == 0) continue;
+        texeditor_dl_summary_record_offset(sum, c->file_id, c->cmd_offset);
+    }
+}
+
+static void texeditor_dl_evict_if_needed(int keep_page)
+{
+    int cap = texeditor_dl_resolve_lru_cap();
+    if (cap >= TEXEDITOR_MAX_CACHED_PAGES || texeditor_page_cache_loaded_count <= cap) {
+        return;
+    }
+    while (texeditor_page_cache_loaded_count > cap) {
+        int victim = -1;
+        uint64_t oldest_tick = UINT64_MAX;
+        for (int p = 1; p < TEXEDITOR_MAX_CACHED_PAGES; p++) {
+            if (p == keep_page || !texeditor_page_cache_valid[p]) continue;
+            if (texeditor_page_lru_tick[p] < oldest_tick) {
+                oldest_tick = texeditor_page_lru_tick[p];
+                victim = p;
+            }
+        }
+        if (victim < 0) break;
+        texeditor_dl_free_slot_buffers(&texeditor_page_cache[victim]);
+        texeditor_page_cache_valid[victim] = 0;
+        texeditor_page_lru_tick[victim] = 0;
+        if (texeditor_page_cache_loaded_count > 0) {
+            texeditor_page_cache_loaded_count--;
+        }
+    }
+}
+
+typedef struct {
+    uint16_t file_id;
     size_t edit_offset;
     size_t delete_len;
     size_t insert_len;
@@ -94,13 +232,13 @@ static void texeditor_dl_copy(texeditor_display_list_t *dst, const texeditor_dis
         memcpy(dst->specials, src->specials, src->special_count * sizeof(texeditor_display_special_t));
     }
 
-    if (src->math_ast_count > dst->math_ast_cap) {
-        dst->math_ast_cap = src->math_ast_count + 32;
-        dst->math_ast = (texeditor_math_ast_node_t *)realloc(dst->math_ast, dst->math_ast_cap * sizeof(texeditor_math_ast_node_t));
+    if (src->cell_count > dst->cell_cap) {
+        dst->cell_cap = src->cell_count + 32;
+        dst->cells = (texeditor_align_cell_t *)realloc(dst->cells, dst->cell_cap * sizeof(texeditor_align_cell_t));
     }
-    dst->math_ast_count = src->math_ast_count;
-    if (src->math_ast_count > 0 && dst->math_ast) {
-        memcpy(dst->math_ast, src->math_ast, src->math_ast_count * sizeof(texeditor_math_ast_node_t));
+    dst->cell_count = src->cell_count;
+    if (src->cell_count > 0 && dst->cells) {
+        memcpy(dst->cells, src->cells, src->cell_count * sizeof(texeditor_align_cell_t));
     }
 }
 
@@ -398,6 +536,56 @@ static void texeditor_extract_whatsit(halfword p, int32_t cur_h, int32_t cur_v,
     }
 }
 
+static void texeditor_dl_add_cell(texeditor_display_list_t *dl,
+                                  uint32_t group_id, uint32_t align_id,
+                                  uint16_t file_id, uint32_t cmd_off,
+                                  int32_t x_sp, int32_t y_sp,
+                                  int32_t width_sp, int32_t height_sp, int32_t depth_sp)
+{
+    if (dl->cell_count >= dl->cell_cap) {
+        size_t new_cap = dl->cell_cap == 0 ? 32 : dl->cell_cap * 2;
+        texeditor_align_cell_t *next = (texeditor_align_cell_t *)realloc(
+            dl->cells, new_cap * sizeof(texeditor_align_cell_t));
+        if (!next) return;
+        dl->cells = next;
+        dl->cell_cap = new_cap;
+    }
+    texeditor_align_cell_t *c = &dl->cells[dl->cell_count++];
+    c->group_id = group_id;
+    c->align_id = align_id;
+    c->file_id = file_id;
+    c->cmd_offset = cmd_off;
+    c->x_sp = x_sp;
+    c->y_sp = y_sp;
+    c->width_sp = width_sp;
+    c->height_sp = height_sp;
+    c->depth_sp = depth_sp;
+}
+
+static void texeditor_dl_maybe_emit_align_cell(texeditor_display_list_t *dl, halfword p,
+                                               halfword parent_box, int32_t x_sp, int32_t y_sp)
+{
+    if (texeditor_mem_role_group == NULL || p < memmin || p > memmax) return;
+    uint64_t rg = texeditor_mem_role_group[p];
+    if (TEXEDITOR_RG_ROLE(rg) != TEXEDITOR_ROLE_CELL) return;
+
+    uint64_t ctag = (texeditor_mem_src_tag != NULL) ? texeditor_mem_src_tag[p] : 0;
+    uint16_t fid = TEXEDITOR_TAG_FILE_ID(ctag);
+    uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(ctag);
+    uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(ctag);
+    uint32_t off = (coff > 0) ? coff : moff;
+    int32_t cw = zmem[p + 1].cint;
+    int32_t ch = zmem[p + 3].cint;
+    int32_t cd = zmem[p + 2].cint;
+    if (ch == 0 && cd == 0 && parent_box != TEXEDITOR_NULL) {
+        ch = zmem[parent_box + 3].cint;
+        cd = zmem[parent_box + 2].cint;
+    }
+    if (cw > 0 && (ch + cd) > 0 && fid > 0 && off > 0) {
+        texeditor_dl_add_cell(dl, TEXEDITOR_RG_GID(rg), TEXEDITOR_RG_AUX(rg), fid, off, x_sp, y_sp, cw, ch, cd);
+    }
+}
+
 /*
  * Traversal for an horizontal list (hlist_node)
  */
@@ -446,6 +634,9 @@ static void texeditor_extract_hlist(halfword this_box, int32_t cur_h, int32_t cu
         switch (t) {
         case TEXEDITOR_NODE_HLIST:
         case TEXEDITOR_NODE_VLIST:
+            if (t == TEXEDITOR_NODE_HLIST) {
+                texeditor_dl_maybe_emit_align_cell(dl, p, this_box, cur_h, base_line + zmem[p + 4].cint);
+            }
             if (zmem[p + 5].hh.v.RH == TEXEDITOR_NULL) {
                 cur_h += zmem[p + 1].cint;
             } else {
@@ -636,6 +827,9 @@ static void texeditor_extract_vlist(halfword this_box, int32_t cur_h, int32_t cu
         switch (t) {
         case TEXEDITOR_NODE_HLIST:
         case TEXEDITOR_NODE_VLIST:
+            if (t == TEXEDITOR_NODE_HLIST) {
+                texeditor_dl_maybe_emit_align_cell(dl, p, this_box, left_edge + zmem[p + 4].cint, cur_v + zmem[p + 3].cint);
+            }
             if (zmem[p + 5].hh.v.RH == TEXEDITOR_NULL) {
                 cur_v += zmem[p + 3].cint + zmem[p + 2].cint;
             } else {
@@ -946,790 +1140,6 @@ static void texeditor_dl_repair_unmapped_tags(texeditor_display_list_t *dl)
 }
 
 /*
- * ===========================================================================
- * Hierarchical Semantic Math AST Builder (dl->math_ast)
- * ===========================================================================
- */
-
-static uint32_t texeditor_dl_add_math_ast(texeditor_display_list_t *dl,
-                                          uint32_t parent_id, uint32_t group_id,
-                                          uint16_t file_id, uint8_t role, uint8_t is_slot,
-                                          uint32_t cmd_off, uint32_t start_off, uint32_t end_off)
-{
-    if (dl->math_ast_count >= dl->math_ast_cap) {
-        size_t new_cap = dl->math_ast_cap == 0 ? 64 : dl->math_ast_cap * 2;
-        dl->math_ast = (texeditor_math_ast_node_t *)realloc(dl->math_ast, new_cap * sizeof(texeditor_math_ast_node_t));
-        dl->math_ast_cap = new_cap;
-    }
-    uint32_t nid = (uint32_t)(dl->math_ast_count + 1);
-    texeditor_math_ast_node_t *n = &dl->math_ast[dl->math_ast_count++];
-    memset(n, 0, sizeof(*n));
-    n->node_id = nid;
-    n->parent_id = parent_id;
-    n->group_id = group_id;
-    n->file_id = file_id;
-    n->role = role;
-    n->is_slot = is_slot;
-    n->cmd_offset = cmd_off;
-    n->start_offset = start_off;
-    n->end_offset = end_off;
-    return nid;
-}
-
-static int texeditor_ast_is_alpha(unsigned char c)
-{
-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-static int texeditor_ast_is_unescaped(const char *src, size_t idx)
-{
-    size_t bs = 0;
-    while (idx > 0 && src[idx - 1] == '\\') {
-        bs++;
-        idx--;
-    }
-    return (bs % 2) == 0;
-}
-
-static size_t texeditor_ast_skip_ws(const char *src, size_t pos, size_t end)
-{
-    while (pos < end) {
-        char c = src[pos];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
-            pos++;
-            continue;
-        }
-        if (c == '%') {
-            while (pos < end && src[pos] != '\n') pos++;
-            continue;
-        }
-        break;
-    }
-    return pos;
-}
-
-/*
- * Parse a TeX argument starting at pos (after optional whitespace):
- *   {...} -> balanced brace group ([open+1, close])
- *   \cmd  -> control sequence ([pos, cmd_end])
- *   x     -> single character ([pos, pos+1])
- */
-static int texeditor_ast_parse_arg(const char *src, size_t end, size_t pos,
-                                   uint32_t *out_cmd_off, uint32_t *out_start,
-                                   uint32_t *out_end, size_t *out_next_pos)
-{
-    pos = texeditor_ast_skip_ws(src, pos, end);
-    if (pos >= end) return 0;
-
-    if (src[pos] == '{') {
-        size_t open_pos = pos;
-        int depth = 1;
-        size_t p = open_pos + 1;
-        while (p < end && depth > 0) {
-            if (src[p] == '%' && texeditor_ast_is_unescaped(src, p)) {
-                while (p < end && src[p] != '\n') p++;
-                continue;
-            }
-            if (src[p] == '\\' && p + 1 < end && !texeditor_ast_is_alpha((unsigned char)src[p + 1])) {
-                p += 2;
-                continue;
-            }
-            if (src[p] == '{') depth++;
-            else if (src[p] == '}') {
-                depth--;
-                if (depth == 0) {
-                    *out_cmd_off = (uint32_t)open_pos;
-                    *out_start = (uint32_t)(open_pos + 1);
-                    *out_end = (uint32_t)p;
-                    *out_next_pos = p + 1;
-                    return 1;
-                }
-            }
-            p++;
-        }
-        *out_cmd_off = (uint32_t)open_pos;
-        *out_start = (uint32_t)(open_pos + 1);
-        *out_end = (uint32_t)end;
-        *out_next_pos = end;
-        return 1;
-    }
-
-    if (src[pos] == '\\') {
-        size_t cs = pos + 1;
-        if (cs < end && texeditor_ast_is_alpha((unsigned char)src[cs])) {
-            while (cs < end && texeditor_ast_is_alpha((unsigned char)src[cs])) cs++;
-        } else if (cs < end) {
-            cs++;
-        }
-        *out_cmd_off = (uint32_t)pos;
-        *out_start = (uint32_t)pos;
-        *out_end = (uint32_t)cs;
-        *out_next_pos = cs;
-        return 1;
-    }
-
-    *out_cmd_off = (uint32_t)pos;
-    *out_start = (uint32_t)pos;
-    *out_end = (uint32_t)(pos + 1);
-    *out_next_pos = pos + 1;
-    return 1;
-}
-
-static int texeditor_ast_match_cmd(const char *cmd, size_t clen, const char *lit)
-{
-    return strlen(lit) == clen && strncmp(cmd, lit, clen) == 0;
-}
-
-static int texeditor_ast_is_frac_cmd(const char *cmd, size_t clen)
-{
-    return texeditor_ast_match_cmd(cmd, clen, "frac") ||
-           texeditor_ast_match_cmd(cmd, clen, "dfrac") ||
-           texeditor_ast_match_cmd(cmd, clen, "tfrac") ||
-           texeditor_ast_match_cmd(cmd, clen, "cfrac") ||
-           texeditor_ast_match_cmd(cmd, clen, "binom") ||
-           texeditor_ast_match_cmd(cmd, clen, "dbinom") ||
-           texeditor_ast_match_cmd(cmd, clen, "tbinom");
-}
-
-static int texeditor_ast_is_big_op_cmd(const char *cmd, size_t clen)
-{
-    static const char *const ops[] = {
-        "int", "oint", "iint", "iiint", "iiiint", "idotsint",
-        "sum", "prod", "coprod",
-        "bigcup", "bigcap", "bigsqcup", "bigvee", "bigwedge",
-        "bigoplus", "bigotimes", "bigodot", "biguplus",
-        "lim", "limsup", "liminf", "sup", "inf", "max", "min", "det", "Pr"
-    };
-    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
-        if (texeditor_ast_match_cmd(cmd, clen, ops[i])) return 1;
-    }
-    return 0;
-}
-
-static int texeditor_ast_is_math_env(const char *name, size_t len)
-{
-    static const char *const envs[] = {
-        "equation", "equation*", "align", "align*", "alignat", "alignat*",
-        "gather", "gather*", "multline", "multline*", "flalign", "flalign*",
-        "eqnarray", "eqnarray*", "math", "displaymath"
-    };
-    for (size_t i = 0; i < sizeof(envs) / sizeof(envs[0]); i++) {
-        if (strlen(envs[i]) == len && strncmp(name, envs[i], len) == 0) return 1;
-    }
-    return 0;
-}
-
-static int texeditor_ast_parse_env_cmd(const char *src, size_t src_len, size_t pos,
-                                       const char *kw, char *out_name, size_t max_name, size_t *out_end)
-{
-    size_t klen = strlen(kw);
-    if (pos + klen + 2 >= src_len || strncmp(src + pos, kw, klen) != 0) return 0;
-    size_t p = texeditor_ast_skip_ws(src, pos + klen, src_len);
-    if (p >= src_len || src[p] != '{') return 0;
-    p++;
-    size_t n = 0;
-    while (p < src_len && src[p] != '}' && src[p] != '\n' && n + 1 < max_name) {
-        out_name[n++] = src[p++];
-    }
-    if (p >= src_len || src[p] != '}') return 0;
-    out_name[n] = '\0';
-    *out_end = p + 1;
-    return texeditor_ast_is_math_env(out_name, n);
-}
-
-/*
- * Locate the enclosing math formula span [out_start, out_end] containing seed_off.
- */
-static int texeditor_ast_find_math_span(const char *src, size_t src_len, uint32_t seed_off,
-                                        uint32_t *out_start, uint32_t *out_end)
-{
-    if (!src || seed_off >= src_len) return 0;
-
-    /* Walk backward up to 4096 bytes stopping at a blank line (paragraph boundary) */
-    size_t para_start = (size_t)seed_off;
-    size_t limit_back = (seed_off > 4096) ? (size_t)(seed_off - 4096) : 0;
-    while (para_start > limit_back) {
-        if (src[para_start - 1] == '\n') {
-            size_t k = para_start - 1;
-            while (k > limit_back && (src[k - 1] == ' ' || src[k - 1] == '\t' || src[k - 1] == '\r')) k--;
-            if (k > limit_back && src[k - 1] == '\n') {
-                break;
-            }
-        }
-        para_start--;
-    }
-
-    size_t scan_end = (size_t)seed_off + 4096;
-    if (scan_end > src_len) scan_end = src_len;
-
-    enum { M_NONE = 0, M_DOLLAR, M_DDOLLAR, M_PAREN, M_BRACK, M_ENV } mode = M_NONE;
-    char cur_env[64] = {0};
-    size_t span_open_delim = 0;
-    size_t span_start = 0;
-
-    size_t p = para_start;
-    while (p < scan_end) {
-        if (mode != M_NONE && p > (size_t)seed_off && src[p] == '\n') {
-            size_t k = p + 1;
-            while (k < scan_end && (src[k] == ' ' || src[k] == '\t' || src[k] == '\r')) k++;
-            if (k < scan_end && src[k] == '\n') break;
-        }
-        if (src[p] == '%' && texeditor_ast_is_unescaped(src, p)) {
-            while (p < scan_end && src[p] != '\n') p++;
-            continue;
-        }
-        if (src[p] == '\\') {
-            if (p + 1 < scan_end && (src[p + 1] == '$' || src[p + 1] == '%' ||
-                src[p + 1] == '{' || src[p + 1] == '}' || src[p + 1] == '_' || src[p + 1] == '\\')) {
-                p += 2;
-                continue;
-            }
-            if (mode == M_NONE) {
-                char env_buf[64];
-                size_t env_end = 0;
-                if (texeditor_ast_parse_env_cmd(src, scan_end, p, "\\begin", env_buf, sizeof(env_buf), &env_end)) {
-                    mode = M_ENV;
-                    strncpy(cur_env, env_buf, sizeof(cur_env) - 1);
-                    cur_env[sizeof(cur_env) - 1] = '\0';
-                    span_open_delim = p;
-                    span_start = env_end;
-                    p = env_end;
-                    continue;
-                }
-                if (p + 1 < scan_end && src[p + 1] == '[') {
-                    mode = M_BRACK;
-                    span_open_delim = p;
-                    span_start = p + 2;
-                    p += 2;
-                    continue;
-                }
-                if (p + 1 < scan_end && src[p + 1] == '(') {
-                    mode = M_PAREN;
-                    span_open_delim = p;
-                    span_start = p + 2;
-                    p += 2;
-                    continue;
-                }
-            } else if (mode == M_ENV) {
-                char env_buf[64];
-                size_t env_end = 0;
-                if (texeditor_ast_parse_env_cmd(src, scan_end, p, "\\end", env_buf, sizeof(env_buf), &env_end) &&
-                    strcmp(env_buf, cur_env) == 0) {
-                    if ((size_t)seed_off >= span_open_delim && (size_t)seed_off <= env_end) {
-                        *out_start = (uint32_t)span_start;
-                        *out_end = (uint32_t)p;
-                        return 1;
-                    }
-                    mode = M_NONE;
-                    p = env_end;
-                    if (p > (size_t)seed_off) break;
-                    continue;
-                }
-            } else if (mode == M_BRACK && p + 1 < scan_end && src[p + 1] == ']') {
-                if ((size_t)seed_off >= span_open_delim && (size_t)seed_off <= p + 2) {
-                    *out_start = (uint32_t)span_start;
-                    *out_end = (uint32_t)p;
-                    return 1;
-                }
-                mode = M_NONE;
-                p += 2;
-                if (p > (size_t)seed_off) break;
-                continue;
-            } else if (mode == M_PAREN && p + 1 < scan_end && src[p + 1] == ')') {
-                if ((size_t)seed_off >= span_open_delim && (size_t)seed_off <= p + 2) {
-                    *out_start = (uint32_t)span_start;
-                    *out_end = (uint32_t)p;
-                    return 1;
-                }
-                mode = M_NONE;
-                p += 2;
-                if (p > (size_t)seed_off) break;
-                continue;
-            }
-            p++;
-            continue;
-        }
-
-        if (src[p] == '$' && texeditor_ast_is_unescaped(src, p)) {
-            int is_double = (p + 1 < scan_end && src[p + 1] == '$');
-            if (mode == M_NONE) {
-                mode = is_double ? M_DDOLLAR : M_DOLLAR;
-                span_open_delim = p;
-                span_start = p + (is_double ? 2 : 1);
-                p = span_start;
-                continue;
-            } else if ((mode == M_DDOLLAR && is_double) || (mode == M_DOLLAR && !is_double)) {
-                size_t close_end = p + (is_double ? 2 : 1);
-                if ((size_t)seed_off >= span_open_delim && (size_t)seed_off <= close_end) {
-                    *out_start = (uint32_t)span_start;
-                    *out_end = (uint32_t)p;
-                    return 1;
-                }
-                mode = M_NONE;
-                p = close_end;
-                if (p > (size_t)seed_off) break;
-                continue;
-            }
-        }
-        p++;
-    }
-
-    if (mode != M_NONE && (size_t)seed_off >= span_open_delim) {
-        *out_start = (uint32_t)span_start;
-        *out_end = (uint32_t)p;
-        return 1;
-    }
-    return 0;
-}
-
-typedef struct {
-    uint16_t fid;
-    uint32_t start;
-    uint32_t end;
-} texeditor_ast_span_t;
-
-typedef struct {
-    uint32_t left_cmd_off;
-    uint32_t body_start;
-} texeditor_ast_delim_frame_t;
-
-static void texeditor_ast_scan_formula(texeditor_display_list_t *dl, uint16_t fid,
-                                       const char *src, uint32_t f_start, uint32_t f_end)
-{
-    uint32_t consumed_scripts[256];
-    int consumed_count = 0;
-    texeditor_ast_delim_frame_t delim_stack[32];
-    int delim_sp = 0;
-
-    size_t p = f_start;
-    while (p < (size_t)f_end) {
-        char c = src[p];
-        if (c == '%') {
-            while (p < (size_t)f_end && src[p] != '\n') p++;
-            continue;
-        }
-        if (c == '\\') {
-            if (p + 1 >= (size_t)f_end) break;
-            if (!texeditor_ast_is_alpha((unsigned char)src[p + 1])) {
-                p += 2;
-                continue;
-            }
-            size_t cmd_off = p;
-            size_t cs = p + 1;
-            while (cs < (size_t)f_end && texeditor_ast_is_alpha((unsigned char)src[cs])) cs++;
-            const char *cmd = src + p + 1;
-            size_t clen = cs - (p + 1);
-
-            if (texeditor_ast_is_frac_cmd(cmd, clen)) {
-                uint32_t cmd1 = 0, s1 = 0, e1 = 0, cmd2 = 0, s2 = 0, e2 = 0;
-                size_t next1 = cs, next2 = cs;
-                if (texeditor_ast_parse_arg(src, f_end, cs, &cmd1, &s1, &e1, &next1) &&
-                    texeditor_ast_parse_arg(src, f_end, next1, &cmd2, &s2, &e2, &next2)) {
-                    uint32_t gid = 0;
-                    for (size_t ri = 0; ri < dl->rule_count; ri++) {
-                        const texeditor_display_rule_t *r = &dl->rules[ri];
-                        if (r->role == TEXEDITOR_ROLE_BAR &&
-                            TEXEDITOR_TAG_FILE_ID(r->src_tag) == fid &&
-                            TEXEDITOR_TAG_MACRO_OFF(r->src_tag) == (uint32_t)cmd_off) {
-                            gid = r->group_id;
-                            break;
-                        }
-                    }
-                    uint32_t bar_id = texeditor_dl_add_math_ast(dl, 0, gid, fid, TEXEDITOR_ROLE_BAR, 0,
-                                                                (uint32_t)cmd_off, (uint32_t)cmd_off, (uint32_t)next2);
-                    texeditor_dl_add_math_ast(dl, bar_id, gid, fid, TEXEDITOR_ROLE_NUM, 1, cmd1, s1, e1);
-                    texeditor_dl_add_math_ast(dl, bar_id, gid, fid, TEXEDITOR_ROLE_DEN, 1, cmd2, s2, e2);
-                }
-                p = cs;
-                continue;
-            }
-
-            if (texeditor_ast_match_cmd(cmd, clen, "sqrt")) {
-                size_t pos = texeditor_ast_skip_ws(src, cs, f_end);
-                if (pos < (size_t)f_end && src[pos] == '[') {
-                    size_t opt_open = pos;
-                    size_t q = opt_open + 1;
-                    int bdepth = 0;
-                    while (q < (size_t)f_end) {
-                        if (src[q] == '\\' && q + 1 < (size_t)f_end) { q += 2; continue; }
-                        if (src[q] == '{') bdepth++;
-                        else if (src[q] == '}' && bdepth > 0) bdepth--;
-                        else if (src[q] == ']' && bdepth == 0) break;
-                        q++;
-                    }
-                    if (q < (size_t)f_end && src[q] == ']') {
-                        texeditor_dl_add_math_ast(dl, 0, 0, fid, TEXEDITOR_ROLE_RADICAL, 1,
-                                                  (uint32_t)opt_open, (uint32_t)(opt_open + 1), (uint32_t)q);
-                        pos = q + 1;
-                    }
-                }
-                uint32_t rcmd = 0, rs = 0, re = 0;
-                size_t rnext = pos;
-                if (texeditor_ast_parse_arg(src, f_end, pos, &rcmd, &rs, &re, &rnext)) {
-                    uint32_t gid = 0;
-                    for (size_t gi = 0; gi < dl->glyph_count; gi++) {
-                        const texeditor_display_glyph_t *g = &dl->glyphs[gi];
-                        if (g->role == TEXEDITOR_ROLE_RADICAL &&
-                            TEXEDITOR_TAG_FILE_ID(g->src_tag) == fid &&
-                            TEXEDITOR_TAG_MACRO_OFF(g->src_tag) == (uint32_t)cmd_off) {
-                            gid = g->group_id;
-                            break;
-                        }
-                    }
-                    texeditor_dl_add_math_ast(dl, 0, gid, fid, TEXEDITOR_ROLE_RADICAL, 1,
-                                              (uint32_t)cmd_off, rs, re);
-                }
-                p = cs;
-                continue;
-            }
-
-            if (texeditor_ast_match_cmd(cmd, clen, "left")) {
-                size_t q = texeditor_ast_skip_ws(src, cs, f_end);
-                if (q < (size_t)f_end) {
-                    if (src[q] == '\\' && q + 1 < (size_t)f_end) {
-                        q++;
-                        if (texeditor_ast_is_alpha((unsigned char)src[q])) {
-                            while (q < (size_t)f_end && texeditor_ast_is_alpha((unsigned char)src[q])) q++;
-                        } else {
-                            q++;
-                        }
-                    } else {
-                        q++;
-                    }
-                }
-                if (delim_sp < 32) {
-                    delim_stack[delim_sp].left_cmd_off = (uint32_t)cmd_off;
-                    delim_stack[delim_sp].body_start = (uint32_t)q;
-                    delim_sp++;
-                }
-                p = q;
-                continue;
-            }
-
-            if (texeditor_ast_match_cmd(cmd, clen, "right")) {
-                if (delim_sp > 0) {
-                    delim_sp--;
-                    texeditor_dl_add_math_ast(dl, 0, 0, fid, TEXEDITOR_ROLE_DELIM, 0,
-                                              delim_stack[delim_sp].left_cmd_off,
-                                              delim_stack[delim_sp].body_start,
-                                              (uint32_t)cmd_off);
-                }
-                p = cs;
-                continue;
-            }
-
-            if (texeditor_ast_is_big_op_cmd(cmd, clen)) {
-                size_t scan = cs;
-                int has_sub = 0, has_sup = 0;
-                uint32_t sub_cmd = 0, sub_s = 0, sub_e = 0;
-                uint32_t sup_cmd = 0, sup_s = 0, sup_e = 0;
-                size_t op_end = cs;
-
-                for (int pass = 0; pass < 3; pass++) {
-                    scan = texeditor_ast_skip_ws(src, scan, f_end);
-                    if (scan + 7 <= (size_t)f_end && strncmp(src + scan, "\\limits", 7) == 0 &&
-                        (scan + 7 == (size_t)f_end || !texeditor_ast_is_alpha((unsigned char)src[scan + 7]))) {
-                        scan += 7;
-                        op_end = scan;
-                        continue;
-                    }
-                    if (scan + 9 <= (size_t)f_end && strncmp(src + scan, "\\nolimits", 9) == 0 &&
-                        (scan + 9 == (size_t)f_end || !texeditor_ast_is_alpha((unsigned char)src[scan + 9]))) {
-                        scan += 9;
-                        op_end = scan;
-                        continue;
-                    }
-                    if (scan < (size_t)f_end && src[scan] == '_' && !has_sub) {
-                        uint32_t acmd = 0;
-                        size_t nextp = scan + 1;
-                        if (texeditor_ast_parse_arg(src, f_end, scan + 1, &acmd, &sub_s, &sub_e, &nextp)) {
-                            has_sub = 1;
-                            sub_cmd = (uint32_t)scan;
-                            if (consumed_count < 256) consumed_scripts[consumed_count++] = sub_cmd;
-                            scan = nextp;
-                            op_end = nextp;
-                            continue;
-                        }
-                    }
-                    if (scan < (size_t)f_end && src[scan] == '^' && !has_sup) {
-                        uint32_t acmd = 0;
-                        size_t nextp = scan + 1;
-                        if (texeditor_ast_parse_arg(src, f_end, scan + 1, &acmd, &sup_s, &sup_e, &nextp)) {
-                            has_sup = 1;
-                            sup_cmd = (uint32_t)scan;
-                            if (consumed_count < 256) consumed_scripts[consumed_count++] = sup_cmd;
-                            scan = nextp;
-                            op_end = nextp;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-
-                uint32_t op_id = texeditor_dl_add_math_ast(dl, 0, 0, fid, TEXEDITOR_ROLE_OP, 0,
-                                                           (uint32_t)cmd_off, (uint32_t)cmd_off, (uint32_t)op_end);
-                if (has_sub) {
-                    texeditor_dl_add_math_ast(dl, op_id, 0, fid, TEXEDITOR_ROLE_LIMIT_LO, 1, sub_cmd, sub_s, sub_e);
-                }
-                if (has_sup) {
-                    texeditor_dl_add_math_ast(dl, op_id, 0, fid, TEXEDITOR_ROLE_LIMIT_UP, 1, sup_cmd, sup_s, sup_e);
-                }
-                p = cs;
-                continue;
-            }
-
-            p = cs;
-            continue;
-        }
-
-        if (c == '_' || c == '^') {
-            int already = 0;
-            for (int i = 0; i < consumed_count; i++) {
-                if (consumed_scripts[i] == (uint32_t)p) {
-                    already = 1;
-                    break;
-                }
-            }
-            if (!already) {
-                uint32_t acmd = 0, as = 0, ae = 0;
-                size_t anext = p + 1;
-                if (texeditor_ast_parse_arg(src, f_end, p + 1, &acmd, &as, &ae, &anext)) {
-                    uint8_t role = (c == '^') ? TEXEDITOR_ROLE_SUP : TEXEDITOR_ROLE_SUB;
-                    texeditor_dl_add_math_ast(dl, 0, 0, fid, role, 1, (uint32_t)p, as, ae);
-                }
-            }
-        }
-        p++;
-    }
-}
-
-static void texeditor_dl_build_math_ast(texeditor_display_list_t *dl)
-{
-    if (!dl) return;
-    dl->math_ast_count = 0;
-
-    int has_math = 0;
-    for (size_t i = 0; i < dl->glyph_count; i++) {
-        if (dl->glyphs[i].role > 0) { has_math = 1; break; }
-    }
-    if (!has_math) {
-        for (size_t i = 0; i < dl->rule_count; i++) {
-            if (dl->rules[i].role > 0) { has_math = 1; break; }
-        }
-    }
-    if (!has_math) return;
-
-    texeditor_ast_span_t spans[64];
-    int span_count = 0;
-
-    for (size_t pass = 0; pass < 2; pass++) {
-        size_t count = (pass == 0) ? dl->glyph_count : dl->rule_count;
-        for (size_t i = 0; i < count; i++) {
-            uint64_t tag = (pass == 0) ? dl->glyphs[i].src_tag : dl->rules[i].src_tag;
-            uint8_t role = (pass == 0) ? dl->glyphs[i].role : dl->rules[i].role;
-            if (role == 0 || tag == 0) continue;
-
-            uint16_t fid = TEXEDITOR_TAG_FILE_ID(tag);
-            uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(tag);
-            uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(tag);
-            uint32_t seed = (coff > 0) ? coff : moff;
-            if (fid == 0 || seed == 0 || fid > (uint16_t)texeditor_vfs_file_count || !texeditor_vfs_files[fid - 1].in_use) {
-                continue;
-            }
-
-            int dup = 0;
-            for (int si = 0; si < span_count; si++) {
-                if (spans[si].fid == fid && seed >= spans[si].start && seed <= spans[si].end) {
-                    dup = 1;
-                    break;
-                }
-            }
-            if (dup || span_count >= 64) continue;
-
-            const char *src = (const char *)texeditor_vfs_files[fid - 1].data;
-            size_t src_len = texeditor_vfs_files[fid - 1].len;
-            uint32_t fs = 0, fe = 0;
-            if (texeditor_ast_find_math_span(src, src_len, seed, &fs, &fe) && fe > fs) {
-                int dup2 = 0;
-                for (int si = 0; si < span_count; si++) {
-                    if (spans[si].fid == fid && spans[si].start == fs && spans[si].end == fe) {
-                        dup2 = 1;
-                        break;
-                    }
-                }
-                if (!dup2) {
-                    spans[span_count].fid = fid;
-                    spans[span_count].start = fs;
-                    spans[span_count].end = fe;
-                    span_count++;
-                }
-            }
-        }
-    }
-
-    for (int si = 0; si < span_count; si++) {
-        uint16_t fid = spans[si].fid;
-        const char *src = (const char *)texeditor_vfs_files[fid - 1].data;
-        texeditor_ast_scan_formula(dl, fid, src, spans[si].start, spans[si].end);
-    }
-
-    if (dl->math_ast_count == 0) return;
-
-    /* 1. Resolve hierarchical parent_id by innermost enclosing source span */
-    for (size_t i = 0; i < dl->math_ast_count; i++) {
-        if (dl->math_ast[i].parent_id != 0) continue;
-        const texeditor_math_ast_node_t *ci = &dl->math_ast[i];
-        uint32_t ci_outer = (ci->end_offset >= ci->cmd_offset) ? (ci->end_offset - ci->cmd_offset) : 0;
-        uint32_t best_parent = 0;
-        uint32_t best_span = 0xFFFFFFFFU;
-
-        for (size_t j = 0; j < dl->math_ast_count; j++) {
-            if (i == j) continue;
-            const texeditor_math_ast_node_t *cj = &dl->math_ast[j];
-            if (cj->file_id != ci->file_id) continue;
-            if (cj->start_offset <= ci->cmd_offset && ci->end_offset <= cj->end_offset) {
-                uint32_t cj_outer = (cj->end_offset >= cj->cmd_offset) ? (cj->end_offset - cj->cmd_offset) : 0;
-                int strictly_outer = (cj_outer > ci_outer) ||
-                                     (cj_outer == ci_outer && cj->node_id < ci->node_id);
-                if (strictly_outer && cj_outer < best_span) {
-                    best_span = cj_outer;
-                    best_parent = cj->node_id;
-                }
-            }
-        }
-        dl->math_ast[i].parent_id = best_parent;
-    }
-
-    /* 2. Populate bounding boxes & group_ids from extracted page glyphs/rules */
-    for (size_t i = 0; i < dl->math_ast_count; i++) {
-        texeditor_math_ast_node_t *n = &dl->math_ast[i];
-        int32_t min_x = 0x7FFFFFFF, max_x = -0x7FFFFFFF;
-        int32_t min_top = 0x7FFFFFFF, max_bot = -0x7FFFFFFF;
-        int has_box = 0;
-
-        for (size_t gi = 0; gi < dl->glyph_count; gi++) {
-            const texeditor_display_glyph_t *g = &dl->glyphs[gi];
-            if (g->role == 0 || TEXEDITOR_TAG_FILE_ID(g->src_tag) != n->file_id) continue;
-            uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(g->src_tag);
-            uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(g->src_tag);
-            uint32_t ioff = (coff > 0) ? coff : moff;
-            int match = (ioff >= n->start_offset && ioff < n->end_offset) ||
-                        (n->role == TEXEDITOR_ROLE_OP && g->role == TEXEDITOR_ROLE_OP && moff == n->cmd_offset) ||
-                        (n->role == TEXEDITOR_ROLE_RADICAL && g->role == TEXEDITOR_ROLE_RADICAL && moff == n->cmd_offset);
-            if (!match) continue;
-            if (n->group_id == 0 && g->group_id > 0 && g->role == n->role) {
-                n->group_id = g->group_id;
-            }
-            int32_t x0 = g->x_sp, x1 = g->x_sp + g->width_sp;
-            int32_t y0 = g->y_sp - g->height_sp, y1 = g->y_sp + g->depth_sp;
-            if (!has_box || x0 < min_x) min_x = x0;
-            if (!has_box || x1 > max_x) max_x = x1;
-            if (!has_box || y0 < min_top) min_top = y0;
-            if (!has_box || y1 > max_bot) max_bot = y1;
-            has_box = 1;
-        }
-
-        for (size_t ri = 0; ri < dl->rule_count; ri++) {
-            const texeditor_display_rule_t *r = &dl->rules[ri];
-            if (r->role == 0 || TEXEDITOR_TAG_FILE_ID(r->src_tag) != n->file_id) continue;
-            uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(r->src_tag);
-            uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(r->src_tag);
-            uint32_t ioff = (coff > 0) ? coff : moff;
-            int match = (ioff >= n->start_offset && ioff < n->end_offset) ||
-                        (n->role == TEXEDITOR_ROLE_BAR && r->role == TEXEDITOR_ROLE_BAR && moff == n->cmd_offset) ||
-                        (n->role == TEXEDITOR_ROLE_RADICAL && r->role == TEXEDITOR_ROLE_RADICAL && moff == n->cmd_offset);
-            if (!match) continue;
-            if (n->group_id == 0 && r->group_id > 0 && r->role == n->role) {
-                n->group_id = r->group_id;
-            }
-            int32_t x0 = r->x_sp, x1 = r->x_sp + r->width_sp;
-            int32_t y0 = r->y_sp - r->height_sp, y1 = r->y_sp;
-            if (!has_box || x0 < min_x) min_x = x0;
-            if (!has_box || x1 > max_x) max_x = x1;
-            if (!has_box || y0 < min_top) min_top = y0;
-            if (!has_box || y1 > max_bot) max_bot = y1;
-            has_box = 1;
-        }
-
-        if (has_box) {
-            n->x_sp = min_x;
-            n->y_sp = max_bot;
-            n->width_sp = max_x - min_x;
-            n->height_sp = max_bot - min_top;
-            n->depth_sp = 0;
-        } else if (n->is_slot) {
-            /* Synthesize bounding box for empty brace slots like \frac{}{b} or x^{} */
-            int placed = 0;
-            const int32_t slot_w = 262144;
-            const int32_t slot_h = 393216;
-            if ((n->role == TEXEDITOR_ROLE_NUM || n->role == TEXEDITOR_ROLE_DEN) && n->parent_id > 0) {
-                const texeditor_math_ast_node_t *bar_node = NULL;
-                for (size_t j = 0; j < dl->math_ast_count; j++) {
-                    if (dl->math_ast[j].node_id == n->parent_id) {
-                        bar_node = &dl->math_ast[j];
-                        break;
-                    }
-                }
-                const texeditor_display_rule_t *bar_rule = NULL;
-                if (bar_node) {
-                    for (size_t ri = 0; ri < dl->rule_count; ri++) {
-                        const texeditor_display_rule_t *r = &dl->rules[ri];
-                        if (r->role == TEXEDITOR_ROLE_BAR &&
-                            TEXEDITOR_TAG_FILE_ID(r->src_tag) == n->file_id &&
-                            TEXEDITOR_TAG_MACRO_OFF(r->src_tag) == bar_node->cmd_offset) {
-                            bar_rule = r;
-                            break;
-                        }
-                    }
-                }
-                if (bar_rule) {
-                    n->x_sp = bar_rule->x_sp + (bar_rule->width_sp > slot_w ? (bar_rule->width_sp - slot_w) / 2 : 0);
-                    n->width_sp = slot_w;
-                    n->height_sp = slot_h;
-                    n->depth_sp = 0;
-                    if (n->role == TEXEDITOR_ROLE_NUM) {
-                        n->y_sp = (bar_rule->y_sp - bar_rule->height_sp) - 65536;
-                    } else {
-                        n->y_sp = bar_rule->y_sp + 65536 + slot_h;
-                    }
-                    placed = 1;
-                }
-            }
-            if (!placed) {
-                const texeditor_display_glyph_t *anchor = NULL;
-                uint32_t best_off = 0;
-                for (size_t gi = 0; gi < dl->glyph_count; gi++) {
-                    const texeditor_display_glyph_t *g = &dl->glyphs[gi];
-                    if (TEXEDITOR_TAG_FILE_ID(g->src_tag) != n->file_id) continue;
-                    uint32_t coff = TEXEDITOR_TAG_CHAR_OFF(g->src_tag);
-                    uint32_t moff = TEXEDITOR_TAG_MACRO_OFF(g->src_tag);
-                    uint32_t ioff = (coff > 0) ? coff : moff;
-                    if (ioff > 0 && ioff <= n->cmd_offset && ioff >= best_off) {
-                        best_off = ioff;
-                        anchor = g;
-                    }
-                }
-                if (anchor) {
-                    n->x_sp = anchor->x_sp + anchor->width_sp;
-                    n->width_sp = slot_w;
-                    n->depth_sp = 0;
-                    if (n->role == TEXEDITOR_ROLE_SUP || n->role == TEXEDITOR_ROLE_LIMIT_UP) {
-                        n->height_sp = 327680;
-                        n->y_sp = (anchor->y_sp - anchor->height_sp) + 262144;
-                    } else if (n->role == TEXEDITOR_ROLE_SUB || n->role == TEXEDITOR_ROLE_LIMIT_LO) {
-                        n->height_sp = 327680;
-                        n->y_sp = anchor->y_sp + 196608;
-                    } else {
-                        n->height_sp = (anchor->height_sp > 0) ? anchor->height_sp : slot_h;
-                        n->y_sp = anchor->y_sp;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/*
  * Main display-list extraction entry point: walks box p (\box255)
  */
 texeditor_display_list_t *texeditor_extract_display_list(halfword p, int shipping_page)
@@ -1750,7 +1160,7 @@ texeditor_display_list_t *texeditor_extract_display_list(halfword p, int shippin
     dl->glyph_count = 0;
     dl->rule_count = 0;
     dl->special_count = 0;
-    dl->math_ast_count = 0;
+    dl->cell_count = 0;
     texeditor_cur_matrix.a = 1.0; texeditor_cur_matrix.b = 0.0;
     texeditor_cur_matrix.c = 0.0; texeditor_cur_matrix.d = 1.0;
     texeditor_cur_matrix.e = 0.0; texeditor_cur_matrix.f = 0.0;
@@ -1785,7 +1195,6 @@ texeditor_display_list_t *texeditor_extract_display_list(halfword p, int shippin
     }
 
     texeditor_dl_repair_unmapped_tags(dl);
-    texeditor_dl_build_math_ast(dl);
 
     uint64_t t1 = texeditor_dl_now_ns();
     dl->extract_us = (double)(t1 - t0) / 1000.0;
@@ -1799,10 +1208,16 @@ texeditor_display_list_t *texeditor_extract_display_list(halfword p, int shippin
         st->extract_us = dl->extract_us;
     }
 
-    /* Cache display list for multi-page random access & IPC queries */
+    /* Cache display list for multi-page random access & IPC queries (LRU bounded) */
     if (dl->page_num >= 1 && dl->page_num < TEXEDITOR_MAX_CACHED_PAGES) {
+        texeditor_dl_update_summary_from_dl(dl->page_num, dl);
+        if (!texeditor_page_cache_valid[dl->page_num]) {
+            texeditor_page_cache_loaded_count++;
+        }
         texeditor_dl_copy(&texeditor_page_cache[dl->page_num], dl);
         texeditor_page_cache_valid[dl->page_num] = 1;
+        texeditor_page_lru_tick[dl->page_num] = ++texeditor_page_lru_clock;
+        texeditor_dl_evict_if_needed(dl->page_num);
     }
 
     /* Auto-dump JSON if specified in environment */
@@ -1842,6 +1257,7 @@ const texeditor_display_list_t *texeditor_get_last_display_list(void)
 const texeditor_display_list_t *texeditor_get_page_display_list(int page_num)
 {
     if (page_num >= 1 && page_num < TEXEDITOR_MAX_CACHED_PAGES && texeditor_page_cache_valid[page_num]) {
+        texeditor_page_lru_tick[page_num] = ++texeditor_page_lru_clock;
         texeditor_dl_catch_up(&texeditor_page_cache[page_num]);
         return &texeditor_page_cache[page_num];
     }
@@ -1852,7 +1268,7 @@ int texeditor_get_total_pages(void)
 {
     int max_p = 1;
     for (int p = 1; p < TEXEDITOR_MAX_CACHED_PAGES; p++) {
-        if (texeditor_page_cache_valid[p]) {
+        if (texeditor_page_summary[p].valid || texeditor_page_cache_valid[p]) {
             max_p = p;
         }
     }
@@ -1862,8 +1278,149 @@ int texeditor_get_total_pages(void)
 void texeditor_invalidate_cached_pages_after(int last_valid_page)
 {
     for (int p = last_valid_page + 1; p < TEXEDITOR_MAX_CACHED_PAGES; p++) {
-        texeditor_page_cache_valid[p] = 0;
+        texeditor_page_summary[p].valid = 0;
+        texeditor_page_summary[p].span_count = 0;
+        if (texeditor_page_cache_valid[p]) {
+            texeditor_dl_free_slot_buffers(&texeditor_page_cache[p]);
+            texeditor_page_cache_valid[p] = 0;
+            texeditor_page_lru_tick[p] = 0;
+            if (texeditor_page_cache_loaded_count > 0) {
+                texeditor_page_cache_loaded_count--;
+            }
+        }
     }
+}
+
+static uint32_t texeditor_shift_u32_offset(uint32_t off, size_t edit_offset, size_t delete_len, size_t insert_len, uint32_t max_val);
+
+static void texeditor_dl_summary_catch_up(int page_num)
+{
+    if (page_num < 1 || page_num >= TEXEDITOR_MAX_CACHED_PAGES) return;
+    texeditor_page_summary_t *sum = &texeditor_page_summary[page_num];
+    if (!sum->valid) return;
+    uint32_t target_seq = (uint32_t)texeditor_dl_edit_log_len;
+    if (sum->applied_edit_seq >= target_seq) return;
+    for (uint32_t seq = sum->applied_edit_seq; seq < target_seq; seq++) {
+        const texeditor_dl_edit_record_t *rec = &texeditor_dl_edit_log[seq];
+        if (rec->file_id == 0 || rec->delete_len == rec->insert_len) continue;
+        for (uint8_t si = 0; si < sum->span_count; si++) {
+            if (sum->spans[si].file_id != rec->file_id) continue;
+            sum->spans[si].min_offset = texeditor_shift_u32_offset(
+                sum->spans[si].min_offset, rec->edit_offset, rec->delete_len, rec->insert_len, 0xFFFFFFU);
+            sum->spans[si].max_offset = texeditor_shift_u32_offset(
+                sum->spans[si].max_offset, rec->edit_offset, rec->delete_len, rec->insert_len, 0xFFFFFFU);
+        }
+    }
+    sum->applied_edit_seq = target_seq;
+}
+
+static const texeditor_page_file_span_t *texeditor_dl_summary_span_for_file(int page_num, uint16_t file_id)
+{
+    if (page_num < 1 || page_num >= TEXEDITOR_MAX_CACHED_PAGES) return NULL;
+    texeditor_dl_summary_catch_up(page_num);
+    const texeditor_page_summary_t *sum = &texeditor_page_summary[page_num];
+    if (!sum->valid || sum->span_count == 0) return NULL;
+    if (file_id == 0) return &sum->spans[0];
+    for (uint8_t i = 0; i < sum->span_count; i++) {
+        if (sum->spans[i].file_id == file_id) return &sum->spans[i];
+    }
+    return NULL;
+}
+
+int texeditor_dl_find_candidate_pages(uint16_t file_id, uint32_t char_offset, int *out_pages, int max_out)
+{
+    if (!out_pages || max_out <= 0 || char_offset == 0) return 0;
+    int max_p = texeditor_get_total_pages();
+    if (max_p < 1) return 0;
+    if (max_p >= TEXEDITOR_MAX_CACHED_PAGES) max_p = TEXEDITOR_MAX_CACHED_PAGES - 1;
+
+    typedef struct {
+        int page;
+        uint32_t dist;
+        uint32_t span;
+    } cand_t;
+    cand_t best[8];
+    int nbest = 0;
+    int cap = max_out < 8 ? max_out : 8;
+
+    /* Fast path: binary search when file_id appears monotonically across pages [1..max_p] */
+    int used_bsearch = 0;
+    if (file_id > 0 && max_p >= 16) {
+        const texeditor_page_file_span_t *s_first = texeditor_dl_summary_span_for_file(1, file_id);
+        const texeditor_page_file_span_t *s_mid = texeditor_dl_summary_span_for_file(max_p / 2, file_id);
+        const texeditor_page_file_span_t *s_last = texeditor_dl_summary_span_for_file(max_p, file_id);
+        if (s_first && s_mid && s_last &&
+            s_first->min_offset <= s_mid->min_offset && s_mid->min_offset <= s_last->min_offset) {
+            int lo = 1, hi = max_p, ans = 1;
+            while (lo <= hi) {
+                int mid = lo + (hi - lo) / 2;
+                const texeditor_page_file_span_t *sm = texeditor_dl_summary_span_for_file(mid, file_id);
+                if (!sm) { ans = 0; break; }
+                if (sm->min_offset <= char_offset) {
+                    ans = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if (ans > 0) {
+                int w_lo = ans - 2;
+                int w_hi = ans + 2;
+                if (w_lo < 1) w_lo = 1;
+                if (w_hi > max_p) w_hi = max_p;
+                const texeditor_page_file_span_t *sa = texeditor_dl_summary_span_for_file(ans, file_id);
+                if (sa && char_offset >= sa->min_offset && char_offset <= sa->max_offset) {
+                    used_bsearch = 1;
+                    for (int p = w_lo; p <= w_hi; p++) {
+                        const texeditor_page_file_span_t *sp = texeditor_dl_summary_span_for_file(p, file_id);
+                        if (!sp) continue;
+                        uint32_t dist = 0;
+                        if (char_offset < sp->min_offset) dist = sp->min_offset - char_offset;
+                        else if (char_offset > sp->max_offset) dist = char_offset - sp->max_offset;
+                        uint32_t span = (sp->max_offset >= sp->min_offset) ? (sp->max_offset - sp->min_offset) : 0;
+                        cand_t c = { p, dist, span };
+                        int pos = nbest;
+                        while (pos > 0 && (c.dist < best[pos - 1].dist ||
+                               (c.dist == best[pos - 1].dist && c.span < best[pos - 1].span))) {
+                            if (pos < cap) best[pos] = best[pos - 1];
+                            pos--;
+                        }
+                        if (pos < cap) {
+                            best[pos] = c;
+                            if (nbest < cap) nbest++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!used_bsearch) {
+        for (int p = 1; p <= max_p; p++) {
+            const texeditor_page_file_span_t *sp = texeditor_dl_summary_span_for_file(p, file_id);
+            if (!sp) continue;
+            uint32_t dist = 0;
+            if (char_offset < sp->min_offset) dist = sp->min_offset - char_offset;
+            else if (char_offset > sp->max_offset) dist = char_offset - sp->max_offset;
+            uint32_t span = (sp->max_offset >= sp->min_offset) ? (sp->max_offset - sp->min_offset) : 0;
+            cand_t c = { p, dist, span };
+            int pos = nbest;
+            while (pos > 0 && (c.dist < best[pos - 1].dist ||
+                   (c.dist == best[pos - 1].dist && c.span < best[pos - 1].span))) {
+                if (pos < cap) best[pos] = best[pos - 1];
+                pos--;
+            }
+            if (pos < cap) {
+                best[pos] = c;
+                if (nbest < cap) nbest++;
+            }
+        }
+    }
+
+    for (int i = 0; i < nbest; i++) {
+        out_pages[i] = best[i].page;
+    }
+    return nbest;
 }
 
 static uint32_t texeditor_shift_u32_offset(uint32_t off, size_t edit_offset, size_t delete_len, size_t insert_len, uint32_t max_val)
@@ -1904,12 +1461,10 @@ static void texeditor_dl_adjust_one(texeditor_display_list_t *dl, uint16_t file_
     for (size_t i = 0; i < dl->special_count; i++) {
         dl->specials[i].src_tag = texeditor_dl_shift_tag(dl->specials[i].src_tag, file_id, edit_offset, delete_len, insert_len);
     }
-    for (size_t i = 0; i < dl->math_ast_count; i++) {
-        texeditor_math_ast_node_t *n = &dl->math_ast[i];
-        if (n->file_id != file_id) continue;
-        n->cmd_offset = texeditor_shift_u32_offset(n->cmd_offset, edit_offset, delete_len, insert_len, 0xFFFFFFFFU);
-        n->start_offset = texeditor_shift_u32_offset(n->start_offset, edit_offset, delete_len, insert_len, 0xFFFFFFFFU);
-        n->end_offset = texeditor_shift_u32_offset(n->end_offset, edit_offset, delete_len, insert_len, 0xFFFFFFFFU);
+    for (size_t i = 0; i < dl->cell_count; i++) {
+        texeditor_align_cell_t *c = &dl->cells[i];
+        if (c->file_id != file_id) continue;
+        c->cmd_offset = texeditor_shift_u32_offset(c->cmd_offset, edit_offset, delete_len, insert_len, 0xFFFFFFFFU);
     }
 }
 
@@ -1959,12 +1514,16 @@ void texeditor_dl_reset_edit_log(void)
             if (texeditor_page_cache_valid[p]) {
                 texeditor_dl_catch_up(&texeditor_page_cache[p]);
             }
+            if (texeditor_page_summary[p].valid) {
+                texeditor_dl_summary_catch_up(p);
+            }
         }
     }
     texeditor_dl_edit_log_len = 0;
     texeditor_current_dl.applied_edit_seq = 0;
     for (int p = 0; p < TEXEDITOR_MAX_CACHED_PAGES; p++) {
         texeditor_page_cache[p].applied_edit_seq = 0;
+        texeditor_page_summary[p].applied_edit_seq = 0;
     }
 }
 
@@ -2025,7 +1584,7 @@ void texeditor_serialize_display_list_json(FILE *f, const texeditor_display_list
     fprintf(f, "  \"glyph_count\": %zu,\n", dl->glyph_count);
     fprintf(f, "  \"rule_count\": %zu,\n", dl->rule_count);
     fprintf(f, "  \"special_count\": %zu,\n", dl->special_count);
-    fprintf(f, "  \"math_ast_count\": %zu,\n", dl->math_ast_count);
+    fprintf(f, "  \"cell_count\": %zu,\n", dl->cell_count);
 
     fprintf(f, "  \"glyphs\": [\n");
     for (size_t i = 0; i < dl->glyph_count; i++) {
@@ -2076,17 +1635,14 @@ void texeditor_serialize_display_list_json(FILE *f, const texeditor_display_list
                    (i + 1 < dl->special_count) ? "," : "");
     }
     texeditor_serialize_fonts_json(f, dl, 1);
-    fprintf(f, "  ],\n  \"math_ast\": [\n");
-    for (size_t i = 0; i < dl->math_ast_count; i++) {
-        const texeditor_math_ast_node_t *n = &dl->math_ast[i];
-        fprintf(f, "    {\"node_id\": %u, \"parent_id\": %u, \"group_id\": %u, \"file_id\": %u, "
-                   "\"role\": %u, \"is_slot\": %u, \"cmd_offset\": %u, \"start_offset\": %u, \"end_offset\": %u, "
+    fprintf(f, "  ],\n  \"cells\": [\n");
+    for (size_t i = 0; i < dl->cell_count; i++) {
+        const texeditor_align_cell_t *c = &dl->cells[i];
+        fprintf(f, "    {\"group_id\": %u, \"align_id\": %u, \"file_id\": %u, \"cmd_offset\": %u, "
                    "\"x_sp\": %d, \"y_sp\": %d, \"width_sp\": %d, \"height_sp\": %d, \"depth_sp\": %d}%s\n",
-                   (unsigned)n->node_id, (unsigned)n->parent_id, (unsigned)n->group_id, (unsigned)n->file_id,
-                   (unsigned)n->role, (unsigned)n->is_slot,
-                   (unsigned)n->cmd_offset, (unsigned)n->start_offset, (unsigned)n->end_offset,
-                   (int)n->x_sp, (int)n->y_sp, (int)n->width_sp, (int)n->height_sp, (int)n->depth_sp,
-                   (i + 1 < dl->math_ast_count) ? "," : "");
+                   (unsigned)c->group_id, (unsigned)c->align_id, (unsigned)c->file_id, (unsigned)c->cmd_offset,
+                   (int)c->x_sp, (int)c->y_sp, (int)c->width_sp, (int)c->height_sp, (int)c->depth_sp,
+                   (i + 1 < dl->cell_count) ? "," : "");
     }
     fprintf(f, "  ]\n}\n");
 }
@@ -2099,9 +1655,9 @@ void texeditor_serialize_display_list_json_compact(FILE *f, const texeditor_disp
         return;
     }
     fprintf(f, "{\"page_num\":%d,\"page_width_sp\":%d,\"page_height_sp\":%d,\"extract_us\":%.2f,"
-               "\"glyph_count\":%zu,\"rule_count\":%zu,\"special_count\":%zu,\"math_ast_count\":%zu,\"glyphs\":[",
+               "\"glyph_count\":%zu,\"rule_count\":%zu,\"special_count\":%zu,\"cell_count\":%zu,\"glyphs\":[",
             dl->page_num, (int)dl->page_width_sp, (int)dl->page_height_sp, dl->extract_us,
-            dl->glyph_count, dl->rule_count, dl->special_count, dl->math_ast_count);
+            dl->glyph_count, dl->rule_count, dl->special_count, dl->cell_count);
     for (size_t i = 0; i < dl->glyph_count; i++) {
         const texeditor_display_glyph_t *g = &dl->glyphs[i];
         fprintf(f, "%s{\"x_sp\":%d,\"y_sp\":%d,\"width_sp\":%d,\"height_sp\":%d,\"depth_sp\":%d,"
@@ -2148,17 +1704,14 @@ void texeditor_serialize_display_list_json_compact(FILE *f, const texeditor_disp
                    (unsigned)TEXEDITOR_TAG_CHAR_OFF(s->src_tag));
     }
     texeditor_serialize_fonts_json(f, dl, 0);
-    fprintf(f, "],\"math_ast\":[");
-    for (size_t i = 0; i < dl->math_ast_count; i++) {
-        const texeditor_math_ast_node_t *n = &dl->math_ast[i];
-        fprintf(f, "%s{\"node_id\":%u,\"parent_id\":%u,\"group_id\":%u,\"file_id\":%u,"
-                   "\"role\":%u,\"is_slot\":%u,\"cmd_offset\":%u,\"start_offset\":%u,\"end_offset\":%u,"
+    fprintf(f, "],\"cells\":[");
+    for (size_t i = 0; i < dl->cell_count; i++) {
+        const texeditor_align_cell_t *c = &dl->cells[i];
+        fprintf(f, "%s{\"group_id\":%u,\"align_id\":%u,\"file_id\":%u,\"cmd_offset\":%u,"
                    "\"x_sp\":%d,\"y_sp\":%d,\"width_sp\":%d,\"height_sp\":%d,\"depth_sp\":%d}",
                    (i > 0 ? "," : ""),
-                   (unsigned)n->node_id, (unsigned)n->parent_id, (unsigned)n->group_id, (unsigned)n->file_id,
-                   (unsigned)n->role, (unsigned)n->is_slot,
-                   (unsigned)n->cmd_offset, (unsigned)n->start_offset, (unsigned)n->end_offset,
-                   (int)n->x_sp, (int)n->y_sp, (int)n->width_sp, (int)n->height_sp, (int)n->depth_sp);
+                   (unsigned)c->group_id, (unsigned)c->align_id, (unsigned)c->file_id, (unsigned)c->cmd_offset,
+                   (int)c->x_sp, (int)c->y_sp, (int)c->width_sp, (int)c->height_sp, (int)c->depth_sp);
     }
     fprintf(f, "]}");
 }
